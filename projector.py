@@ -91,6 +91,8 @@ class Config:
         extra = raw.pop("secret_patterns", [])
         cfg = cls(**raw)
         cfg.secret_patterns = list(DEFAULT_SECRET_PATTERNS) + list(extra)
+        if cfg.owner and not re.fullmatch(r"\d+:\d+", cfg.owner):
+            raise SystemExit('config: owner must be "uid:gid", for example "33:33"')
         if cfg.frontmatter not in ("summary", "strip", "keep"):
             raise SystemExit("config: frontmatter must be summary, strip or keep")
         return cfg
@@ -285,7 +287,8 @@ def select(cfg: Config, paths: list[str]) -> Selection:
             drop(p, "outside include")
             continue
         full = cfg.source / p
-        text = full.read_text("utf-8", "replace") if is_note or _looks_text(full) else ""
+        # Every file is scanned, binaries included (null bytes do not stop the scan).
+        text = full.read_bytes().decode("utf-8", "replace")
         fields, body = split_frontmatter(text) if is_note else ({}, "")
         if not in_scope and not fm_match(fields, cfg.include_frontmatter):
             drop(p, "outside include")
@@ -313,12 +316,6 @@ def select(cfg: Config, paths: list[str]) -> Selection:
         else:
             assets.add(p)
     return Selection(notes, assets, excluded, hits)
-
-
-def _looks_text(path: Path) -> bool:
-    with open(path, "rb") as fh:
-        chunk = fh.read(4096)
-    return b"\0" not in chunk
 
 
 # --------------------------------------------------------------------------- layout
@@ -568,8 +565,15 @@ def project(cfg: Config) -> Projection:
     files: dict[str, bytes] = {}
     for note in sel.notes.values():
         files[note.dest] = render(cfg, note, resolver, commit, stats).encode()
+    secrets = [re.compile(p) for p in cfg.secret_patterns]
     for a in sorted(stats.assets_used):
-        files[posixpath.join(ASSET_DIR, a)] = (cfg.source / a).read_bytes()
+        data = (cfg.source / a).read_bytes()
+        # Scan again on the bytes that get copied: the file may have changed since select().
+        if any(rx.search(data.decode("utf-8", "replace")) for rx in secrets):
+            sel.excluded[a] = "secret pattern in content"
+            sel.rules_hit["secret pattern in content"] += 1
+            continue
+        files[posixpath.join(ASSET_DIR, a)] = data
     # Every folder that holds pages needs a Readme.md to show as a page. Its
     # children are the pages in it and the pages of its direct subfolders.
     children: dict[str, set[str]] = defaultdict(set)
@@ -649,12 +653,16 @@ def sync(cfg: Config, proj: Projection, dry_run: bool) -> SyncResult:
         dest = target / rel
         _makedirs(dest.parent, target, uid, gid)
         fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-")
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(proj.files[rel])
-        os.chmod(tmp, 0o644)
-        if uid is not None:
-            os.chown(tmp, uid, gid)
-        os.replace(tmp, dest)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(proj.files[rel])
+            os.chmod(tmp, 0o644)
+            if uid is not None:
+                os.chown(tmp, uid, gid)
+            os.replace(tmp, dest)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
     for rel in deleted:
         have[rel].unlink()
     for dirpath, dirnames, filenames in os.walk(target, topdown=False):

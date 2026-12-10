@@ -117,6 +117,36 @@ class TestSelection(Fixture):
         self.assertIn("topics/Secret Plan.md", P.project(self.cfg()).selection.notes)
 
 
+class TestReviewFixes(Fixture):
+    def test_binary_with_null_is_scanned(self):
+        write(self.src, "topics/blob.bin", b"\0\0-----BEGIN RSA PRIVATE KEY-----\n")
+        sel = P.project(self.cfg()).selection
+        self.assertEqual(sel.excluded["topics/blob.bin"], "secret pattern in content")
+
+    def test_asset_rescanned_at_copy(self):
+        cfg = self.cfg()
+        orig = P.select
+
+        def select_then_change(c, paths):
+            sel = orig(c, paths)
+            self.assertIn("topics/pic.png", sel.assets)  # clean when selected
+            (self.src / "topics/pic.png").write_bytes(b"AKIAABCDEFGHIJKLMNOP")
+            return sel
+
+        P.select = select_then_change
+        try:
+            proj = P.project(cfg)
+        finally:
+            P.select = orig
+        self.assertNotIn(".vault-assets/topics/pic.png", proj.files)
+        self.assertEqual(proj.selection.excluded["topics/pic.png"], "secret pattern in content")
+
+    def test_bad_owner_rejected(self):
+        self.cfg_path.write_text(self.cfg_path.read_text() + 'owner = "33"\n')
+        with self.assertRaises(SystemExit):
+            self.cfg()
+
+
 class TestRender(Fixture):
     def test_layout_and_links(self):
         files = P.project(self.cfg()).files
