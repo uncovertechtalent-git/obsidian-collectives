@@ -103,10 +103,10 @@ def render(node: dict, out_links: dict, in_links: list, paths: dict, titles: dic
     for kind in ("tree", "body", "nav"):
         if kind not in kinds:
             continue
-        targets = sorted(set(out_links.get(kind, [])) - {node["id"]}, key=lambda t: titles[t].lower())
+        targets = sorted(set(out_links.get(kind, [])) - {node["id"]}, key=lambda t: (titles[t].lower(), t))
         if targets:
             lines += [f"## {SECTIONS[kind]}", ""] + [f"- {link(t)}" for t in targets] + [""]
-    sources = sorted(set(in_links) - {node["id"]}, key=lambda t: titles[t].lower())
+    sources = sorted(set(in_links) - {node["id"]}, key=lambda t: (titles[t].lower(), t))
     if sources:
         lines += ["## Linked from", ""] + [f"- {link(s)}" for s in sources] + [""]
     return "\n".join(lines).rstrip() + "\n"

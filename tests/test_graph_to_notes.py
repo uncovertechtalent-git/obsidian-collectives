@@ -77,6 +77,24 @@ class TestConvert(unittest.TestCase):
             self.assertEqual(G.main([str(d / "g.json"), str(d / "other"), "--min-nodes", "100"]), 1)
             self.assertFalse((d / "other").exists())
 
+    def test_output_stable_across_hash_seeds(self):
+        import os
+        import subprocess
+        graph = dict(GRAPH, links=GRAPH["links"] + [
+            {"source": "https://example.org/docs/b/", "target": t, "kind": "body"}
+            for t in ("https://example.org/docs/c/", "https://example.org/docs/a/")])
+        graph["nodes"] = graph["nodes"] + [{"id": "https://example.org/docs/d/", "title": "README.md"}]
+        graph["links"] = graph["links"] + [{"source": "https://example.org/docs/b/", "target": "https://example.org/docs/d/"}]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "g.json").write_text(json.dumps(graph))
+            outs = []
+            for seed in ("1", "2", "3"):
+                env = dict(os.environ, PYTHONHASHSEED=seed)
+                subprocess.run([sys.executable, str(Path(G.__file__)), str(d / "g.json"), str(d / seed)], env=env, check=True, capture_output=True)
+                outs.append((d / seed / "example.org/docs/README.md.md").read_text())
+            self.assertEqual(len(set(outs)), 1)
+
     def test_rerun_replaces(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
