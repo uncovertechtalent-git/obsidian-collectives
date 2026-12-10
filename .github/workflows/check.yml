@@ -1,0 +1,25 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: shellcheck
+        run: shellcheck -s sh examples/sync.sh
+      - name: systemd units verify
+        run: |
+          sudo install -m 755 examples/sync.sh /usr/local/sbin/obsidian-collectives-sync
+          systemd-analyze verify examples/systemd/obsidian-collectives.service examples/systemd/obsidian-collectives.timer
+      - name: example config loads
+        run: python3 -c "import projector; projector.Config.load(__import__('pathlib').Path('examples/config.example.toml'))"

@@ -1,0 +1,203 @@
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import projector as P  # noqa: E402
+
+
+def write(root: Path, rel: str, text: str | bytes) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(text, bytes):
+        p.write_bytes(text)
+    else:
+        p.write_text(textwrap.dedent(text).lstrip("\n"))
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.src, self.dst = base / "vault", base / "out"
+        self.src.mkdir()
+        write(self.src, "topics/_moc.md", """
+            ---
+            type: moc
+            tags: [kb/topics]
+            ---
+            # Topics
+            See [[Alpha]] and [[beta-note|the beta]] and [[Missing Note]].
+            """)
+        write(self.src, "topics/Alpha.md", """
+            ---
+            aliases:
+              - First Letter
+            ---
+            Alpha links to [[beta-note#Some Heading]] and embeds ![[pic.png]].
+            `[[not a link]]`
+            ```
+            [[also not a link]]
+            ```
+            """)
+        write(self.src, "topics/beta-note.md", "Back to [[First Letter]]. Out: [[Secret Plan]].\n")
+        write(self.src, "topics/pic.png", b"\x89PNG\r\n\x1a\n\0\0")
+        write(self.src, "topics/deep/Gamma.md", "Gamma sees [[topics/Alpha]] and [md](../Alpha.md).\n")
+        write(self.src, "topics/private-note.md", "---\nvisibility: private (until marked)\n---\nhidden\n")
+        write(self.src, "topics/Secret Plan.md", "not a secret by content\n")
+        write(self.src, "topics/keys.md", "aws AKIAABCDEFGHIJKLMNOP here\n")
+        write(self.src, "topics/names.md", "This note names Jane Doe.\n")
+        write(self.src, "elsewhere/Out.md", "out of scope\n")
+        write(self.src, "elsewhere/Shared.md", "---\nvisibility: public\n---\nshared\n")
+        write(self.src, ".obsidian/app.json", "{}")
+        self.cfg_path = base / "c.toml"
+        self.cfg_path.write_text(textwrap.dedent(f"""
+            source = "{self.src}"
+            target = "{self.dst}"
+            title = "Test"
+            include = ["topics/"]
+            include_frontmatter = {{ visibility = ["public"] }}
+            exclude = ["**/*Secret*", "!topics/Secret Plan.md", "**/*plan*"]
+            exclude_frontmatter = {{ visibility = ["private"] }}
+            exclude_content = ["Jane Doe"]
+            """))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cfg(self):
+        return P.Config.load(self.cfg_path)
+
+
+class TestGlob(unittest.TestCase):
+    def test_anchored_and_floating(self):
+        self.assertTrue(P.glob_to_regex("personal-kb/").match("personal-kb/a/b.md"))
+        self.assertFalse(P.glob_to_regex("personal-kb/").match("x/personal-kb/a.md"))
+        self.assertTrue(P.glob_to_regex("**/*divorce*").match("a/b/x-divorce-y.md"))
+        self.assertTrue(P.glob_to_regex("*.key").match("deep/path/id.key"))
+        self.assertFalse(P.glob_to_regex("pillars/Personal *").match("pillars/sub/Personal x.md"))
+
+
+class TestFrontmatter(unittest.TestCase):
+    def test_parse(self):
+        fields, body = P.split_frontmatter("---\na: 1\nb: [x, 'y z']\nc:\n  - p\n  - q\n---\nbody\n")
+        self.assertEqual(fields, {"a": "1", "b": ["x", "y z"], "c": ["p", "q"]})
+        self.assertEqual(body, "body\n")
+
+    def test_no_frontmatter(self):
+        self.assertEqual(P.split_frontmatter("# x\n"), ({}, "# x\n"))
+
+    def test_first_word_match(self):
+        self.assertTrue(P.fm_match({"visibility": "private (later)"}, {"visibility": ["private"]}))
+        self.assertIsNone(P.fm_match({"visibility": "privateish"}, {"visibility": ["private"]}))
+
+
+class TestSelection(Fixture):
+    def test_scope_and_exclusions(self):
+        proj = P.project(self.cfg())
+        notes = set(proj.selection.notes)
+        self.assertIn("topics/Alpha.md", notes)
+        self.assertIn("elsewhere/Shared.md", notes)  # included by frontmatter
+        self.assertNotIn("elsewhere/Out.md", notes)
+        self.assertNotIn("topics/private-note.md", notes)
+        self.assertNotIn("topics/keys.md", notes)  # secret pattern
+        self.assertNotIn("topics/names.md", notes)  # exclude_content
+        # '!topics/Secret Plan.md' re-includes it, then '**/*plan*' excludes it again: last match wins
+        self.assertNotIn("topics/Secret Plan.md", notes)
+        ex = proj.selection.excluded
+        self.assertEqual(ex["topics/keys.md"], "secret pattern in content")
+        self.assertTrue(ex["topics/private-note.md"].startswith("frontmatter visibility"))
+
+    def test_negation(self):
+        self.cfg_path.write_text(self.cfg_path.read_text().replace(', "**/*plan*"', ""))
+        self.assertIn("topics/Secret Plan.md", P.project(self.cfg()).selection.notes)
+
+
+class TestRender(Fixture):
+    def test_layout_and_links(self):
+        files = P.project(self.cfg()).files
+        self.assertIn("topics/Readme.md", files)  # MOC became the folder page
+        self.assertIn("topics/deep/Readme.md", files)  # generated folder page
+        self.assertIn("Readme.md", files)
+        moc = files["topics/Readme.md"].decode()
+        self.assertIn("[Alpha](Alpha.md)", moc)
+        self.assertIn("[the beta](beta-note.md)", moc)
+        self.assertIn("*Missing Note*", moc)
+        self.assertNotIn("---\ntype", moc)
+        self.assertIn("*type: moc · tags: kb/topics*", moc)
+        alpha = files["topics/Alpha.md"].decode()
+        self.assertIn("(beta-note.md#some-heading)", alpha)
+        self.assertIn("![pic.png](../.vault-assets/topics/pic.png)", alpha)
+        self.assertIn("`[[not a link]]`", alpha)
+        self.assertIn("[[also not a link]]", alpha)
+        beta = files["topics/beta-note.md"].decode()
+        self.assertIn("[First Letter](Alpha.md)", beta)  # alias
+        self.assertIn("*Secret Plan*", beta)  # link to an excluded note leaks no target
+        gamma = files["topics/deep/Gamma.md"].decode()
+        self.assertIn("[topics/Alpha](../Alpha.md)", gamma)
+        self.assertIn("[md](../Alpha.md)", gamma)
+        self.assertIn(".vault-assets/topics/pic.png", files)
+        self.assertTrue(alpha.startswith("> **Read-only projection.**"))
+
+    def test_note_beside_folder_becomes_folder_page(self):
+        write(self.src, "topics/deep.md", "deep page text\n")
+        files = P.project(self.cfg()).files
+        self.assertIn("deep page text", files["topics/deep/Readme.md"].decode())
+        self.assertNotIn("topics/deep.md", files)
+
+
+class TestSync(Fixture):
+    def run_main(self, *args):
+        return P.main([str(self.cfg_path), *args])
+
+    def test_refuses_unmarked_target(self):
+        self.dst.mkdir()
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_idempotent_mirror_and_overwrite(self):
+        self.run_main("--init")
+        self.assertEqual(self.run_main(), 0)
+        page = self.dst / "topics/Alpha.md"
+        first = page.read_bytes()
+        page.write_text("edited in Collectives")
+        (self.dst / "topics/.attachments.42").mkdir()
+        (self.dst / "topics/.attachments.42/x.png").write_bytes(b"x")
+        self.run_main()
+        self.assertEqual(page.read_bytes(), first)  # edit overwritten
+        self.assertTrue((self.dst / "topics/.attachments.42/x.png").exists())  # not ours, kept
+        (self.src / "topics/beta-note.md").unlink()
+        self.run_main()
+        self.assertFalse((self.dst / "topics/beta-note.md").exists())  # deletion mirrored
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.deleted), ([], []))
+
+    def test_delete_guard(self):
+        self.run_main("--init")
+        self.run_main()
+        for p in list((self.src / "topics").rglob("*.md")) + [self.src / "elsewhere/Shared.md"]:
+            p.unlink()
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_last_ok_written(self):
+        last = Path(self.tmp.name) / "LAST_OK"
+        self.cfg_path.write_text(self.cfg_path.read_text() + f'last_ok = "{last}"\n')
+        self.run_main("--init")
+        self.run_main()
+        self.assertIn('"pages"', last.read_text())
+
+    def test_git_source_lists_tracked_files_only(self):
+        subprocess.run(["git", "init", "-q", str(self.src)], check=True)
+        subprocess.run(["git", "-C", str(self.src), "add", "topics"], check=True)
+        write(self.src, "topics/untracked.md", "x\n")
+        self.assertNotIn("topics/untracked.md", P.list_source(self.src))
+        self.assertIn("topics/Alpha.md", P.list_source(self.src))
+
+
+if __name__ == "__main__":
+    unittest.main()

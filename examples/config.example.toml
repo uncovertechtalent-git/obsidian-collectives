@@ -1,0 +1,50 @@
+# obsidian-collectives instance config. Relative paths resolve from this file's folder.
+
+# The vault checkout (read only) and the collective's folder in the Nextcloud data directory:
+#   <datadirectory>/appdata_<instanceid>/collectives/<folder id>
+source = "/srv/vault"
+target = "/srv/nextcloud/data/appdata_abc123/collectives/7"
+
+# Title of the generated top page.
+title = "Vault"
+
+# Scope. Empty include means every file. Globs are vault-relative; a pattern
+# with a '/' is anchored at the vault root, '**' spans folders.
+include = ["notes/", "essays/"]
+# Notes outside include still come in when their frontmatter matches.
+include_frontmatter = { visibility = ["public"] }
+
+# Exclusions run after the scope. The last matching pattern wins; '!pattern' takes a path back in.
+exclude = [
+  "private/",
+  "**/*secret*",
+  "**/*credential*",
+  "**/*.key",
+  "**/*.pem",
+  "!notes/secret-sauce-recipe.md",
+]
+# A note whose frontmatter value matches (first word, case ignored) stays out.
+exclude_frontmatter = { visibility = ["private"], tags = ["personal"] }
+# A note whose text matches any of these regexes stays out.
+exclude_content = []
+# Extra secret regexes on top of the built-in ones (private keys, cloud and forge tokens, 'password: ...').
+secret_patterns = []
+
+# Folder index notes, first match wins; the note becomes the folder's page.
+index_names = ["_moc.md", "index.md", "README.md"]
+
+# summary: one line with summary_keys; strip: drop frontmatter; keep: show it as a YAML block.
+frontmatter = "summary"
+summary_keys = ["type", "status", "updated", "tags"]
+
+# Written files get this owner (the web server user), "uid:gid". Empty keeps the running user.
+owner = "33:33"
+
+# Run after a change so Nextcloud's file cache sees the new files.
+post_command = "sh -c 'cd /srv/nextcloud && docker compose exec -T -u www-data app php occ files:scan-app-data collectives/7 </dev/null'"
+
+# Touched after every good run, for a freshness alert.
+last_ok = "/var/lib/obsidian-collectives/LAST_OK"
+
+# Refuse a run that would delete more than this share of the files already in the target.
+max_delete_fraction = 0.5
