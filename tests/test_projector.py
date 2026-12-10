@@ -140,6 +140,29 @@ class TestReviewFixes(Fixture):
             P.select = orig
         self.assertNotIn(".vault-assets/topics/pic.png", proj.files)
         self.assertEqual(proj.selection.excluded["topics/pic.png"], "secret pattern in content")
+        self.assertNotIn(".vault-assets", proj.files["topics/Alpha.md"].decode())  # no link to the missing file
+
+    def test_asset_gone_at_copy(self):
+        orig = P.select
+
+        def select_then_delete(c, paths):
+            sel = orig(c, paths)
+            (self.src / "topics/pic.png").unlink()
+            return sel
+
+        P.select = select_then_delete
+        try:
+            proj = P.project(self.cfg())
+        finally:
+            P.select = orig
+        self.assertEqual(proj.selection.excluded["topics/pic.png"], "unreadable at copy")
+        self.assertNotIn(".vault-assets", proj.files["topics/Alpha.md"].decode())
+
+    def test_long_fences(self):
+        write(self.src, "topics/fence.md", "````\n```\n[[Alpha]]\n```\n````\n[[Alpha]]\n")
+        text = P.project(self.cfg()).files["topics/fence.md"].decode()
+        self.assertIn("```\n[[Alpha]]\n```", text)  # inside the 4-backtick block: untouched
+        self.assertTrue(text.rstrip().endswith("[Alpha](Alpha.md)"))  # after it: rewritten
 
     def test_bad_owner_rejected(self):
         self.cfg_path.write_text(self.cfg_path.read_text() + 'owner = "33"\n')

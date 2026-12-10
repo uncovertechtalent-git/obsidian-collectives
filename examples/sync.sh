@@ -17,11 +17,14 @@ if [ -n "${GRAPH_URL:-}" ]; then
   curl -fsS --max-time 120 -o "$tmp" "$GRAPH_URL"
   python3 "$LIBDIR/graph_to_notes.py" "$tmp" "$CHECKOUT" --min-nodes "${MIN_NODES:-1}"
 else
+  # Git runs GIT_SSH_COMMAND through a shell, so the inner quotes are meant literally.
+  # shellcheck disable=SC2089,SC2090
   if [ -n "${SSH_CONFIG:-}" ]; then
-    GIT_SSH_COMMAND="ssh -F $SSH_CONFIG"
+    GIT_SSH_COMMAND="ssh -F '$SSH_CONFIG'"
   else
-    GIT_SSH_COMMAND="ssh -i $DEPLOY_KEY -o IdentitiesOnly=yes -o BatchMode=yes"
+    GIT_SSH_COMMAND="ssh -i '$DEPLOY_KEY' -o IdentitiesOnly=yes -o BatchMode=yes"
   fi
+  # shellcheck disable=SC2090
   export GIT_SSH_COMMAND
   branch=$(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD)
   git -C "$CHECKOUT" fetch --quiet origin "$branch"

@@ -49,7 +49,7 @@ DEFAULT_SECRET_PATTERNS = [
 
 LINK_RE = re.compile(r"(!?)\[\[([^\]\n]+?)\]\]")
 MDLINK_RE = re.compile(r"(!?)\[([^\]\n]*)\]\(([^)\s]+)(\s+\"[^\"]*\")?\)")
-FENCE_RE = re.compile(r"^(\s*)(```|~~~)")
+FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})")
 
 
 # --------------------------------------------------------------------------- config
@@ -362,9 +362,10 @@ def plan_layout(cfg: Config, notes: dict[str, Note]) -> None:
 
 
 class Resolver:
-    def __init__(self, notes: dict[str, Note], assets: set[str]):
+    def __init__(self, notes: dict[str, Note], assets: set[str], asset_ok=None):
         self.notes = notes
         self.assets = assets
+        self.asset_ok = asset_ok or (lambda a: True)
         self.by_name: dict[str, list[str]] = defaultdict(list)
         self.by_path: dict[str, str] = {}
         for p, n in notes.items():
@@ -414,6 +415,10 @@ class Resolver:
         return self._nearest(cands, from_path) if cands else None
 
     def asset(self, target: str, from_path: str) -> str | None:
+        found = self._asset(target, from_path)
+        return found if found is not None and self.asset_ok(found) else None
+
+    def _asset(self, target: str, from_path: str) -> str | None:
         t = target.strip().strip("/")
         low = t.lower()
         if low in self.asset_by_path:
@@ -504,8 +509,8 @@ def render(cfg: Config, note: Note, resolver: Resolver, commit: str, stats: Rend
             tok = fm.group(2)
             if in_fence is None:
                 in_fence = tok
-            elif in_fence == tok:
-                in_fence = None
+            elif tok[0] == in_fence[0] and len(tok) >= len(in_fence) and not line.strip()[len(tok):].strip():
+                in_fence = None  # a closing fence: same character, at least as long, no info string
             out_lines.append(line)
             continue
         if in_fence:
@@ -559,21 +564,37 @@ def project(cfg: Config) -> Projection:
     paths = list_source(cfg.source)
     sel = select(cfg, paths)
     plan_layout(cfg, sel.notes)
-    resolver = Resolver(sel.notes, sel.assets)
+    secrets = [re.compile(p) for p in cfg.secret_patterns]
+    asset_data: dict[str, bytes | None] = {}
+
+    def asset_ok(a: str) -> bool:
+        """Read an embedded file once, at render time, and scan the bytes that get
+        copied: it may have changed or gone since select(). A file that fails
+        is never linked, so no page points at a missing asset."""
+        if a not in asset_data:
+            try:
+                data = (cfg.source / a).read_bytes()
+            except OSError:
+                data, reason = None, "unreadable at copy"
+            else:
+                reason = "secret pattern in content"
+                if not any(rx.search(data.decode("utf-8", "replace")) for rx in secrets):
+                    reason = None
+            if reason:
+                data = None
+                sel.excluded[a] = reason
+                sel.rules_hit[reason] += 1
+            asset_data[a] = data
+        return asset_data[a] is not None
+
+    resolver = Resolver(sel.notes, sel.assets, asset_ok)
     commit = source_commit(cfg.source)
     stats = RenderStats()
     files: dict[str, bytes] = {}
     for note in sel.notes.values():
         files[note.dest] = render(cfg, note, resolver, commit, stats).encode()
-    secrets = [re.compile(p) for p in cfg.secret_patterns]
     for a in sorted(stats.assets_used):
-        data = (cfg.source / a).read_bytes()
-        # Scan again on the bytes that get copied: the file may have changed since select().
-        if any(rx.search(data.decode("utf-8", "replace")) for rx in secrets):
-            sel.excluded[a] = "secret pattern in content"
-            sel.rules_hit["secret pattern in content"] += 1
-            continue
-        files[posixpath.join(ASSET_DIR, a)] = data
+        files[posixpath.join(ASSET_DIR, a)] = asset_data[a]
     # Every folder that holds pages needs a Readme.md to show as a page. Its
     # children are the pages in it and the pages of its direct subfolders.
     children: dict[str, set[str]] = defaultdict(set)
