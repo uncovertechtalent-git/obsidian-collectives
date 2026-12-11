@@ -1,0 +1,10 @@
+[Unit]
+Description=Project the Obsidian vault into Nextcloud Collectives every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
