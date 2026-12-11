@@ -37,6 +37,8 @@ Each run:
 
 Links inside code spans and fenced code blocks are left alone.
 
+Set `collective_url` to the collective's address as the browser shows it (for example `/apps/collectives/Notes-7`). The Collectives web app resolves a link against the browser URL, where a page has no `.md` and a folder page has no `Readme.md`, so with `collective_url` set every page link is written as a router path: `<collective_url>/<folder>/<page title>`. Without it, links stay relative file paths, which other Markdown readers follow but Collectives does not. Links to embedded files stay relative file paths either way.
+
 ## Link graphs
 
 `graph_to_notes.py graph.json notes/` reads

@@ -69,6 +69,11 @@ class Config:
     frontmatter: str = "summary"  # summary | strip | keep
     summary_keys: list[str] = field(default_factory=lambda: ["type", "status", "updated", "tags"])
     banner: str = DEFAULT_BANNER
+    # The collective's address as the browser shows it, for example
+    # "/apps/collectives/Notes-7". When set, page links are written as router
+    # paths under it, which is what the Collectives web app follows. Empty:
+    # links stay relative file paths (fine for other Markdown readers).
+    collective_url: str = ""
     title: str = ""
     owner: str = ""  # "uid:gid" for written files, empty keeps the current user
     post_command: str = ""
@@ -435,6 +440,20 @@ def rel_link(from_dest: str, to_dest: str) -> str:
     return quote(rel, safe="/#.-_~()")
 
 
+def page_link(cfg: "Config", from_dest: str, to_dest: str) -> str:
+    """Link from one page to another. Collectives resolves a link against the
+    browser URL, where a page has no .md and a folder page has no Readme.md,
+    so file-relative links only work for other readers."""
+    if not cfg.collective_url:
+        return rel_link(from_dest, to_dest)
+    if posixpath.basename(to_dest) == INDEX:
+        path = posixpath.dirname(to_dest)
+    else:
+        path = to_dest[: -len(NOTE_EXT)]
+    base = cfg.collective_url.rstrip("/")
+    return base + ("/" + quote(path, safe="/-_.~()") if path else "")
+
+
 def slug_heading(h: str) -> str:
     s = re.sub(r"[^\w\- ]", "", h.strip().lower())
     return re.sub(r"\s+", "-", s)
@@ -476,7 +495,7 @@ def render(cfg: Config, note: Note, resolver: Resolver, commit: str, stats: Rend
             stats.unresolved += 1
             return f"*{text}*"
         stats.links += 1
-        href = rel_link(note.dest, resolver.notes[dest_note].dest)
+        href = page_link(cfg, note.dest, resolver.notes[dest_note].dest)
         if dest_note == note.src:
             href = ""
         if heading:
@@ -494,7 +513,7 @@ def render(cfg: Config, note: Note, resolver: Resolver, commit: str, stats: Rend
         dest_note = resolver.note(path, note.src) if path.lower().endswith(NOTE_EXT) else None
         if dest_note:
             stats.links += 1
-            out = rel_link(note.dest, resolver.notes[dest_note].dest) + (f"#{frag}" if frag else "")
+            out = page_link(cfg, note.dest, resolver.notes[dest_note].dest) + (f"#{frag}" if frag else "")
             return f"{bang}[{label}]({out}{title})"
         asset = resolver.asset(path, note.src)
         if asset:
@@ -540,12 +559,13 @@ def render(cfg: Config, note: Note, resolver: Resolver, commit: str, stats: Rend
     return "\n".join(head) + "\n\n" + body
 
 
-def folder_page(folder: str, children: list[str], banner: str) -> str:
+def folder_page(cfg: "Config", folder: str, children: list[str]) -> str:
+    banner = cfg.banner
     title = posixpath.basename(folder) or "Vault"
     lines = [banner.format(path=(folder + "/") if folder else "/", commit=""), "", f"# {title}", ""]
     for c in sorted(children, key=str.lower):
         name = posixpath.basename(c[:-len(INDEX) - 1]) if c.endswith("/" + INDEX) else posixpath.basename(c)[: -len(NOTE_EXT)]
-        lines.append(f"- [{name}]({rel_link(posixpath.join(folder, INDEX), c)})")
+        lines.append(f"- [{name}]({page_link(cfg, posixpath.join(folder, INDEX), c)})")
     return "\n".join(lines) + "\n"
 
 
@@ -614,7 +634,7 @@ def project(cfg: Config) -> Projection:
     for d, kids in children.items():
         idx = posixpath.join(d, INDEX) if d else INDEX
         if idx not in files:
-            text = folder_page(d, sorted(kids), cfg.banner)
+            text = folder_page(cfg, d, sorted(kids))
             if d == "" and cfg.title:
                 text = text.replace("# Vault", f"# {cfg.title}", 1)
             files[idx] = text.encode()
