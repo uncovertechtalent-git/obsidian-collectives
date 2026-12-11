@@ -196,6 +196,19 @@ class TestRender(Fixture):
         self.assertIn(".vault-assets/topics/pic.png", files)
         self.assertTrue(alpha.startswith("> **Read-only projection.**"))
 
+    def test_router_links(self):
+        self.cfg_path.write_text(self.cfg_path.read_text() + 'collective_url = "/apps/collectives/Test-3/"\n')
+        files = P.project(self.cfg()).files
+        alpha = files["topics/Alpha.md"].decode()
+        self.assertIn("(/apps/collectives/Test-3/topics/beta-note#some-heading)", alpha)
+        self.assertIn("(../.vault-assets/topics/pic.png)", alpha)  # files stay file-relative
+        gamma = files["topics/deep/Gamma.md"].decode()
+        self.assertIn("[md](/apps/collectives/Test-3/topics/Alpha)", gamma)
+        root = files["Readme.md"].decode()
+        self.assertIn("[topics](/apps/collectives/Test-3/topics)", root)  # a folder page is its folder path
+        deep = files["topics/deep/Readme.md"].decode()  # generated folder page
+        self.assertIn("[Gamma](/apps/collectives/Test-3/topics/deep/Gamma)", deep)
+
     def test_note_beside_folder_becomes_folder_page(self):
         write(self.src, "topics/deep.md", "deep page text\n")
         files = P.project(self.cfg()).files

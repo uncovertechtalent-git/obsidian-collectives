@@ -5,6 +5,10 @@
 source = "/srv/vault"
 target = "/srv/nextcloud/data/appdata_abc123/collectives/7"
 
+# The collective's address as the browser shows it. Set it: the Collectives web app
+# resolves links against the browser URL, so page links must be router paths.
+collective_url = "/apps/collectives/Notes-7"
+
 # Title of the generated top page.
 title = "Vault"
 
