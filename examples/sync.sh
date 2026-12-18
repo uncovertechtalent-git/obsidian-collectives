@@ -18,10 +18,15 @@ if [ -n "${GRAPH_URL:-}" ]; then
   tmp=$(mktemp)
   trap 'rm -f "$tmp"' EXIT
   curl -fsS --max-time 120 -o "$tmp" "$GRAPH_URL"
-  set -- --min-nodes "${MIN_NODES:-1}" --style "${NOTES_STYLE:-list}"
+  style=${NOTES_STYLE:-list}
+  case $style in
+    list|readable) ;;
+    *) echo "NOTES_STYLE=$style is unknown: using list" >&2; style=list ;;
+  esac
+  set -- --min-nodes "${MIN_NODES:-1}" --style "$style"
   if [ -n "${SUMMARIES:-}" ]; then
     # A wrong setting must not stop the sync: say so and go on without summaries.
-    if [ "${NOTES_STYLE:-list}" = readable ] && [ -d "$SUMMARIES" ]; then
+    if [ "$style" = readable ] && [ -d "$SUMMARIES" ]; then
       set -- "$@" --summaries "$SUMMARIES"
     else
       echo "SUMMARIES=$SUMMARIES ignored: it needs NOTES_STYLE=readable and an existing folder" >&2

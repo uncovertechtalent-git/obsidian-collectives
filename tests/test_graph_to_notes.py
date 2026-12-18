@@ -1,4 +1,7 @@
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -136,13 +139,16 @@ class TestConvert(unittest.TestCase):
         text = next(t for t in files.values() if t.startswith("---") and "# T\n" in t)
         row = next(l for l in text.splitlines() if l.startswith("| Lives at"))
         self.assertEqual(row.count("|"), 3)  # the address cannot add a column
+        for name in ("| Kind", "| Date", "| Tags"):
+            self.assertEqual(next(l for l in text.splitlines() if l.startswith(name)).count("|"), 3, name)
+        self.assertIn("| Date | 2026-01 |", text)
+        self.assertTrue(next(l for l in text.splitlines() if l.startswith("| Tags")).endswith("t/ |"))  # no backslash before the last pipe
+        self.assertEqual(G.href("https://example.org/a\u2028b"), "https://example.org/a%E2%80%A8b")
         self.assertIn("(https://example.org/a%7Cb%20%28c%29/)", row)
         body = text.split("---", 2)[2]  # the front matter holds the raw values, quoted
         self.assertNotIn("[[example.org/index]]", body)  # a kind or a tag cannot make a link
         self.assertNotIn("[x](https://evil.example)", body)
         self.assertIn("**Linked from** 8 pages: ", text)  # eight sources of equal rank: ordered by title
-        import os
-        import subprocess
         code = ("import json,sys,hashlib;sys.path.insert(0,sys.argv[1]);import graph_to_notes as G;"
                 "f=G.convert(json.loads(sys.argv[2]),{'body','tree'},'readable');"
                 "print(hashlib.sha256(json.dumps(sorted(f.items())).encode()).hexdigest())")
@@ -160,6 +166,20 @@ class TestConvert(unittest.TestCase):
             self.assertEqual(G.read_summary(d / "sum", "note"), "")
             (d / "sum" / "ok.md").write_text("\ufeffinside\n", encoding="utf-8")
             self.assertEqual(G.read_summary(d / "sum", "ok"), "inside")  # a byte order mark is dropped
+            (d / "sum" / "huge.md").write_text("x" * (4 * G.MAX_SUMMARY + 1))
+            real_read = Path.read_text
+            try:
+                Path.read_text = lambda *a, **k: self.fail("a file over the size limit must not be read")
+                self.assertEqual(G.read_summary(d / "sum", "huge"), "")
+            finally:
+                Path.read_text = real_read
+
+    def test_ordinary_hosts_keep_their_folder(self):
+        for host in ("example.org", "example.org:8080", "sub.example-site.org", "xn--bcher-kva.example", "example.org."):
+            self.assertEqual(G.url_parts(f"https://{host}/a/")[0], host)
+        self.assertEqual(G.url_parts("https://WWW.Example.org/a/")[0], "example.org")
+        self.assertEqual(G.url_parts("https://../a/")[0], "untitled")
+        self.assertNotIn("|", G.url_parts("https://ex|ample.org/a/")[0])
 
     def test_refuses_foreign_folder_and_small_graph(self):
         with tempfile.TemporaryDirectory() as d:

@@ -34,7 +34,7 @@ import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 FIELDS = ("id", "title", "kind", "site", "desc", "date", "tags")
 MARKER = ".graph-to-notes-output"
@@ -54,9 +54,16 @@ def safe_name(s: str, limit: int = 120) -> str:
     return (s[:limit].rstrip() or "untitled")
 
 
+def safe_host(host: str) -> str:
+    """The host as a folder name. An ordinary host, also one with a port, stays as
+    it is; only what could leave the output folder or break a link is replaced."""
+    host = re.sub(r"[\\/|\[\]\x00-\x1f]", "-", host)
+    return host if host.strip(".") else "untitled"
+
+
 def url_parts(url: str) -> list[str]:
     u = urlsplit(url)
-    host = safe_name(u.netloc.lower().removeprefix("www.") or "local", 80)  # never a "..", "/" or "|" from a hostile id
+    host = safe_host(u.netloc.lower().removeprefix("www.") or "local")
     segs = [safe_name(unquote(p), 80) for p in u.path.split("/") if p]
     return [host, *segs]
 
@@ -136,7 +143,7 @@ def cell(s: str) -> str:
 
 def href(url: str) -> str:
     """A URL that cannot end its Markdown link or break a table row."""
-    return re.sub(r"[\s|()<>\\]", lambda m: "%%%02X" % ord(m.group()), url)
+    return re.sub(r"[\s|()<>\\]", lambda m: quote(m.group(), safe=""), url)
 
 
 def read_summary(summaries: Path | None, note_path: str) -> str:
@@ -225,6 +232,9 @@ def convert(graph: dict, kinds: set[str], style: str = "list", summaries: Path |
             out[s][k].append(t)
             if k != "nav":
                 back[t].append(s)
+    clashes = len(nodes) - len({paths[n["id"]].lower() for n in nodes})
+    if clashes:  # two ids that differ only in what a file name cannot hold
+        print(f"warning: {clashes} node(s) share a note path with another node and are left out", file=sys.stderr)
     if style != "readable":
         return {paths[n["id"]] + ".md": render(n, out[n["id"]], back[n["id"]], paths, titles, kinds) for n in nodes}
     readable = kinds - {"nav"}  # site navigation is no reading matter
