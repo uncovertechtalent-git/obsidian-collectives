@@ -53,7 +53,7 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 
 `--style readable` writes each note as a page that reads from the top: a table of key facts (kind, address, date, tags), the description as the lead, a section "Where it sits" that names the page it is part of and the six most linked pages it links to, and "Linked from" in one line with a count. A page with more than six links in one direction ends with "All links", the complete lists as one paragraph each, so no link of the graph is left out. `nav` links are never shown in this style. The default style, `list`, is unchanged.
 
-`--summaries DIR` (with `--style readable`) adds a section "What the page says" to every note that has a file `DIR/<note path>.md`, where the note path is the one this tool gives the note, for example `example.org/docs/Alpha.md`. The file's text is used as it is. The tool fetches nothing and runs no model: a summary is text that you wrote or checked. A file above 20,000 characters is left out.
+`--summaries DIR` (with `--style readable`) adds a section "What the page says" to every note that has a file `DIR/<note path>.md`, where the note path is the one this tool gives the note, for example `example.org/docs/Alpha.md`. The file's text is used as it is. The tool fetches nothing and runs no model: a summary is text that you wrote or checked. A summary longer than 20,000 characters is left out. In this style the key facts are escaped so that a tag, a kind, or an address from the graph cannot add a link or break the table.
 
 `examples/sync.sh` with `GRAPH_URL` set fetches the graph, converts it and projects it in one run. `NOTES_STYLE=readable` and `SUMMARIES=<folder>` in `sync.env` pass the two options on.
 

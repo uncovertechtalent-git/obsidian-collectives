@@ -56,7 +56,7 @@ def safe_name(s: str, limit: int = 120) -> str:
 
 def url_parts(url: str) -> list[str]:
     u = urlsplit(url)
-    host = u.netloc.lower().removeprefix("www.") or "local"
+    host = safe_name(u.netloc.lower().removeprefix("www.") or "local", 80)  # never a "..", "/" or "|" from a hostile id
     segs = [safe_name(unquote(p), 80) for p in u.path.split("/") if p]
     return [host, *segs]
 
@@ -129,8 +129,14 @@ def oxford(items: list[str]) -> str:
 
 
 def cell(s: str) -> str:
-    """Text for a table cell: one line, no column break."""
-    return re.sub(r"\s+", " ", s).replace("|", "-").strip()
+    """Text for a table cell: one line, no column break, and no markup of its own."""
+    s = re.sub(r"\s+", " ", s).replace("\\", "/").replace("|", "-").strip()
+    return re.sub(r"([\[\]`<>*_])", r"\\\1", s)
+
+
+def href(url: str) -> str:
+    """A URL that cannot end its Markdown link or break a table row."""
+    return re.sub(r"[\s|()<>\\]", lambda m: "%%%02X" % ord(m.group()), url)
 
 
 def read_summary(summaries: Path | None, note_path: str) -> str:
@@ -140,9 +146,9 @@ def read_summary(summaries: Path | None, note_path: str) -> str:
         return ""
     root = summaries.resolve()
     f = (root / (note_path + ".md")).resolve()
-    if root not in f.parents or not f.is_file():
+    if root not in f.parents or not f.is_file() or f.stat().st_size > 4 * MAX_SUMMARY:
         return ""
-    text = f.read_text(encoding="utf-8", errors="replace").strip()
+    text = f.read_text(encoding="utf-8-sig", errors="replace").strip()
     return text if len(text) <= MAX_SUMMARY else ""
 
 
@@ -173,7 +179,7 @@ def render_readable(node: dict, out_links: dict, in_links: list, paths: dict, ti
     lines = [*fm, f"# {title}", "", "| Key facts | |", "|---|---|"]
     if kind:
         lines.append(f"| Kind | {cell(KIND_LABELS.get(kind, kind))} |")
-    lines.append(f"| Lives at | [{cell(shown)}]({nid}) |")
+    lines.append(f"| Lives at | [{cell(shown)}]({href(nid)}) |")
     if node.get("date"):
         lines.append(f"| Date | {cell(str(node['date']))} |")
     if tags:

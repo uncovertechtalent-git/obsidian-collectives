@@ -122,6 +122,45 @@ class TestConvert(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 G.main([str(d / "g.json"), str(d / "n2"), "--summaries", str(d / "sum")])  # needs --style readable
 
+    def test_readable_hostile_fields_and_stable_output(self):
+        nodes = [{"id": "https://example.org/a|b (c)/", "title": "T", "kind": "[[example.org/index]]", "date": "2026|01",
+                  "tags": ["[x](https://evil.example)", "t\\"]},
+                 {"id": "https://../etc/", "title": "dots"}, {"id": "https://ex|ample.org/x/", "title": "pipe host"}]
+        nodes += [{"id": f"https://example.org/n{i}/", "title": f"N{i}"} for i in range(8)]
+        links = [{"source": f"https://example.org/n{i}/", "target": "https://example.org/a|b (c)/", "kind": "body"} for i in range(8)]
+        graph = {"nodes": nodes, "links": links}
+        files = G.convert(graph, {"body", "tree"}, "readable")
+        for path in files:
+            self.assertNotIn("..", Path(path).parts)  # no note can leave the output folder
+            self.assertNotIn("|", path)
+        text = next(t for t in files.values() if t.startswith("---") and "# T\n" in t)
+        row = next(l for l in text.splitlines() if l.startswith("| Lives at"))
+        self.assertEqual(row.count("|"), 3)  # the address cannot add a column
+        self.assertIn("(https://example.org/a%7Cb%20%28c%29/)", row)
+        body = text.split("---", 2)[2]  # the front matter holds the raw values, quoted
+        self.assertNotIn("[[example.org/index]]", body)  # a kind or a tag cannot make a link
+        self.assertNotIn("[x](https://evil.example)", body)
+        self.assertIn("**Linked from** 8 pages: ", text)  # eight sources of equal rank: ordered by title
+        import os
+        import subprocess
+        code = ("import json,sys,hashlib;sys.path.insert(0,sys.argv[1]);import graph_to_notes as G;"
+                "f=G.convert(json.loads(sys.argv[2]),{'body','tree'},'readable');"
+                "print(hashlib.sha256(json.dumps(sorted(f.items())).encode()).hexdigest())")
+        root = str(Path(__file__).resolve().parent.parent)
+        seen = {subprocess.run([sys.executable, "-c", code, root, json.dumps(graph)], capture_output=True, text=True,
+                               check=True, env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("0", "1", "7")}
+        self.assertEqual(len(seen), 1)
+
+    def test_summary_symlink_outside_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "sum").mkdir()
+            (d / "secret.md").write_text("outside")
+            (d / "sum" / "note.md").symlink_to(d / "secret.md")
+            self.assertEqual(G.read_summary(d / "sum", "note"), "")
+            (d / "sum" / "ok.md").write_text("\ufeffinside\n", encoding="utf-8")
+            self.assertEqual(G.read_summary(d / "sum", "ok"), "inside")  # a byte order mark is dropped
+
     def test_refuses_foreign_folder_and_small_graph(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

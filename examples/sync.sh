@@ -8,6 +8,7 @@
 #   MIN_NODES=100                                    refuse a graph smaller than this
 #   NOTES_STYLE=readable                             optional: pages that read as articles (default: list)
 #   SUMMARIES=/var/lib/obsidian-collectives/summaries  optional, with NOTES_STYLE=readable: one summary per note
+# NOTES_STYLE needs the graph_to_notes.py of the same release: install both files together.
 # or a git clone of an Obsidian vault, pulled with a read-only deploy key:
 #   SSH_CONFIG=/etc/obsidian-collectives/ssh_config  (or DEPLOY_KEY=/etc/obsidian-collectives/deploy_key)
 set -eu
@@ -18,7 +19,14 @@ if [ -n "${GRAPH_URL:-}" ]; then
   trap 'rm -f "$tmp"' EXIT
   curl -fsS --max-time 120 -o "$tmp" "$GRAPH_URL"
   set -- --min-nodes "${MIN_NODES:-1}" --style "${NOTES_STYLE:-list}"
-  if [ -n "${SUMMARIES:-}" ]; then set -- "$@" --summaries "$SUMMARIES"; fi
+  if [ -n "${SUMMARIES:-}" ]; then
+    # A wrong setting must not stop the sync: say so and go on without summaries.
+    if [ "${NOTES_STYLE:-list}" = readable ] && [ -d "$SUMMARIES" ]; then
+      set -- "$@" --summaries "$SUMMARIES"
+    else
+      echo "SUMMARIES=$SUMMARIES ignored: it needs NOTES_STYLE=readable and an existing folder" >&2
+    fi
+  fi
   python3 "$LIBDIR/graph_to_notes.py" "$tmp" "$CHECKOUT" "$@"
 else
   # Git runs GIT_SSH_COMMAND through a shell, so the inner quotes are meant literally.
