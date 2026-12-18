@@ -15,6 +15,11 @@ the description, a link to the live URL, the links it makes, the page it sits
 under and the pages that link to it, as [[wikilinks]] that projector.py turns
 into Collectives links. Only the fields listed in FIELDS are carried over.
 
+With --style readable a note reads as a page: a table of key facts, the
+description as the lead, a summary when --summaries holds one for the note,
+sentences that name the most linked pages, and the complete link lists as one
+paragraph each. No link is left out, and nothing is fetched or generated.
+
 The output folder is rebuilt on every run. Standard library only.
 """
 from __future__ import annotations
@@ -34,6 +39,11 @@ from urllib.parse import unquote, urlsplit
 FIELDS = ("id", "title", "kind", "site", "desc", "date", "tags")
 MARKER = ".graph-to-notes-output"
 SECTIONS = {"body": "Links", "tree": "Part of", "nav": "Navigation"}
+KIND_LABELS = {"doc": "Docs page", "page": "Page", "tag": "Tag", "topic": "Topic", "service": "Service",
+               "github": "Repository on GitHub", "substack": "Substack post", "reddit": "Reddit post",
+               "dashboard": "Dashboard"}
+TOP = 6  # links a readable sentence names before it says "and N more"
+MAX_SUMMARY = 20_000  # characters; a longer summary file is left out
 UNSAFE = re.compile(r'[\\/:*?"<>|#^\[\]\x00-\x1f]')
 
 
@@ -112,7 +122,91 @@ def render(node: dict, out_links: dict, in_links: list, paths: dict, titles: dic
     return "\n".join(lines).rstrip() + "\n"
 
 
-def convert(graph: dict, kinds: set[str]) -> dict[str, str]:
+def oxford(items: list[str]) -> str:
+    if len(items) <= 2:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + ", and " + items[-1]
+
+
+def cell(s: str) -> str:
+    """Text for a table cell: one line, no column break."""
+    return re.sub(r"\s+", " ", s).replace("|", "-").strip()
+
+
+def read_summary(summaries: Path | None, note_path: str) -> str:
+    """The summary somebody wrote for this note, or ''. It lies in the summaries
+    folder under the note's own relative path."""
+    if summaries is None:
+        return ""
+    root = summaries.resolve()
+    f = (root / (note_path + ".md")).resolve()
+    if root not in f.parents or not f.is_file():
+        return ""
+    text = f.read_text(encoding="utf-8", errors="replace").strip()
+    return text if len(text) <= MAX_SUMMARY else ""
+
+
+def render_readable(node: dict, out_links: dict, in_links: list, paths: dict, titles: dict,
+                    indeg: dict, summary: str) -> str:
+    nid = node["id"]
+
+    def link(target: str) -> str:
+        return f"[[{paths[target]}|{titles[target].replace('|', '-').replace(']]', '] ]')}]]"
+
+    def ranked(targets) -> list[str]:  # most linked first, then by title
+        return sorted(set(targets) - {nid}, key=lambda t: (-indeg.get(t, 0), titles[t].lower(), t))
+
+    def by_title(targets: list[str]) -> list[str]:
+        return sorted(targets, key=lambda t: (titles[t].lower(), t))
+
+    fm = ["---"]
+    for key, label in (("kind", "type"), ("site", "site"), ("date", "updated")):
+        if node.get(key):
+            fm.append(f"{label}: {yaml_str(str(node[key]))}")
+    tags = [str(t) for t in node.get("tags") or []]
+    if tags:
+        fm.append("tags: [" + ", ".join(yaml_str(t) for t in tags) + "]")
+    fm.append("---")
+    title = node.get("title") or nid
+    kind = str(node.get("kind") or "")
+    shown = nid.split("://", 1)[-1]
+    lines = [*fm, f"# {title}", "", "| Key facts | |", "|---|---|"]
+    if kind:
+        lines.append(f"| Kind | {cell(KIND_LABELS.get(kind, kind))} |")
+    lines.append(f"| Lives at | [{cell(shown)}]({nid}) |")
+    if node.get("date"):
+        lines.append(f"| Date | {cell(str(node['date']))} |")
+    if tags:
+        lines.append(f"| Tags | {cell(', '.join(tags))} |")
+    lines.append("")
+    if node.get("desc"):
+        lines += [node["desc"].strip(), ""]
+    if summary:
+        lines += ["## What the page says", "", summary, ""]
+    parents, body, back = ranked(out_links.get("tree", [])), ranked(out_links.get("body", [])), ranked(in_links)
+    sit = []
+    if parents:
+        sit.append(f"This page is part of {oxford([link(t) for t in parents])}.")
+    if body:
+        names, more = [link(t) for t in body[:TOP]], len(body) - TOP
+        sit.append(f"It links to {', '.join(names)}, and {more} more." if more > 0 else f"It links to {oxford(names)}.")
+    if not sit:
+        sit.append("The graph records no outgoing links for this page.")
+    lines += ["## Where it sits", "", " ".join(sit), ""]
+    if back:
+        names, more = [link(t) for t in back[:TOP]], len(back) - TOP
+        head = f"**Linked from** {len(back)} page{'s' if len(back) != 1 else ''}: "
+        lines += [head + (f"{', '.join(names)}, and {more} more." if more > 0 else f"{oxford(names)}."), ""]
+    if len(body) > TOP or len(back) > TOP:
+        lines += ["## All links", ""]
+        if len(body) > TOP:
+            lines += ["Links to: " + oxford([link(t) for t in by_title(body)]) + ".", ""]
+        if len(back) > TOP:
+            lines += ["Linked from: " + oxford([link(t) for t in by_title(back)]) + ".", ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def convert(graph: dict, kinds: set[str], style: str = "list", summaries: Path | None = None) -> dict[str, str]:
     nodes = [{k: n[k] for k in FIELDS if k in n} for n in graph.get("nodes", []) if n.get("id")]
     ids = {n["id"] for n in nodes}
     paths = plan_paths(nodes)
@@ -125,7 +219,13 @@ def convert(graph: dict, kinds: set[str]) -> dict[str, str]:
             out[s][k].append(t)
             if k != "nav":
                 back[t].append(s)
-    return {paths[n["id"]] + ".md": render(n, out[n["id"]], back[n["id"]], paths, titles, kinds) for n in nodes}
+    if style != "readable":
+        return {paths[n["id"]] + ".md": render(n, out[n["id"]], back[n["id"]], paths, titles, kinds) for n in nodes}
+    readable = kinds - {"nav"}  # site navigation is no reading matter
+    indeg = {i: len(set(srcs) - {i}) for i, srcs in back.items()}
+    return {paths[n["id"]] + ".md": render_readable(
+        n, {k: v for k, v in out[n["id"]].items() if k in readable}, back[n["id"]], paths, titles, indeg,
+        read_summary(summaries, paths[n["id"]])) for n in nodes}
 
 
 def write_tree(files: dict[str, str], dest: Path) -> None:
@@ -157,10 +257,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("dest", type=Path, help="output folder, replaced on every run")
     ap.add_argument("--links", default="body,tree", help="link kinds to keep (default body,tree; nav is site navigation)")
     ap.add_argument("--min-nodes", type=int, default=1, help="refuse a graph with fewer nodes")
+    ap.add_argument("--style", choices=("list", "readable"), default="list",
+                    help="list: link lists per section (default); readable: key facts, sentences, one-line link lists")
+    ap.add_argument("--summaries", type=Path,
+                    help="with --style readable: folder of summaries, <note path>.md each, shown as 'What the page says'")
     args = ap.parse_args(argv)
     graph = json.loads(args.graph.read_text(encoding="utf-8"))
     kinds = {k.strip() for k in args.links.split(",") if k.strip()}
-    files = convert(graph, kinds)
+    if args.summaries and args.style != "readable":
+        ap.error("--summaries needs --style readable")
+    if args.summaries and not args.summaries.is_dir():
+        ap.error(f"--summaries {args.summaries}: no such folder")
+    files = convert(graph, kinds, args.style, args.summaries)
     if len(files) < args.min_nodes:
         print(f"graph has {len(files)} nodes, fewer than --min-nodes {args.min_nodes}: nothing written", file=sys.stderr)
         return 1
