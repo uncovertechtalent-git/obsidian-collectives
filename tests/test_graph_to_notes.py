@@ -180,6 +180,28 @@ class TestConvert(unittest.TestCase):
         self.assertEqual(G.url_parts("https://WWW.Example.org/a/")[0], "example.org")
         self.assertEqual(G.url_parts("https://../a/")[0], "untitled")
         self.assertNotIn("|", G.url_parts("https://ex|ample.org/a/")[0])
+        long_host = "a" * 100 + ".example"
+        self.assertEqual(G.safe_host(long_host), long_host)  # never cut
+        self.assertEqual(G.safe_host("user:pw@example.org"), "user:pw@example.org")
+        self.assertEqual(G.safe_host("a\\..\\b"), "a-..-b")
+        self.assertEqual(G.safe_host("a/../b"), "a-..-b")
+        self.assertEqual(G.safe_host("[::1]"), "-::1-")
+        self.assertEqual(G.safe_host("a\x00b"), "a-b")
+        for dots in (".", "..", " .. ", ". ."):
+            self.assertEqual(G.safe_host(dots), "untitled")
+
+    def test_clash_warning(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            files = G.convert({"nodes": [{"id": "https://a.org", "title": "A"}, {"id": "https://a.org/", "title": "A2"}]}, {"body"})
+        self.assertEqual(len(files), 1)
+        self.assertIn("1 node(s) share a note path", err.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            G.convert(GRAPH, {"body", "tree"})
+        self.assertEqual(err.getvalue(), "")
 
     def test_refuses_foreign_folder_and_small_graph(self):
         with tempfile.TemporaryDirectory() as d:

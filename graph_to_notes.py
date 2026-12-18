@@ -58,7 +58,7 @@ def safe_host(host: str) -> str:
     """The host as a folder name. An ordinary host, also one with a port, stays as
     it is; only what could leave the output folder or break a link is replaced."""
     host = re.sub(r"[\\/|\[\]\x00-\x1f]", "-", host)
-    return host if host.strip(".") else "untitled"
+    return host if host.strip(". ") else "untitled"
 
 
 def url_parts(url: str) -> list[str]:
