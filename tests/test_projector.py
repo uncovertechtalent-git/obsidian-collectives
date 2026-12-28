@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -5,6 +6,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import projector as P  # noqa: E402
@@ -249,6 +251,339 @@ class TestSync(Fixture):
             p.unlink()
         with self.assertRaises(SystemExit):
             self.run_main()
+
+    def test_hand_written_pages_survive(self):
+        self.run_main("--init")
+        self.run_main()
+        mine = self.dst / "topics/Written by hand.md"
+        mine.write_text("a page a person wrote beside ours")
+        folder = self.dst / "Programme"
+        (folder / "Week 1").mkdir(parents=True)
+        (folder / "Readme.md").write_text("a folder a person made")
+        (folder / "Week 1/Readme.md").write_text("a subpage")
+        (self.dst / "Empty by hand").mkdir()
+        self.run_main()
+        (self.src / "topics/deep/Gamma.md").unlink()  # our own folder topics/deep empties
+        self.run_main()
+        self.assertEqual(mine.read_text(), "a page a person wrote beside ours")
+        self.assertEqual((folder / "Readme.md").read_text(), "a folder a person made")
+        self.assertEqual((folder / "Week 1/Readme.md").read_text(), "a subpage")
+        self.assertTrue((self.dst / "Empty by hand").is_dir())
+        self.assertFalse((self.dst / "topics/deep").exists())  # emptied by our deletion, removed
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.deleted, res.kept, res.foreign), ([], [], [], 3))
+        manifest = json.loads((self.dst / P.MANIFEST).read_text())["files"]
+        self.assertNotIn("topics/Written by hand.md", manifest)
+        self.assertNotIn("Programme/Readme.md", manifest)
+        self.assertIn("topics/Alpha.md", manifest)
+
+    def test_hand_written_page_on_a_source_path_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "topics/Delta.md", "written in the collective first\n")
+        write(self.src, "topics/Delta.md", "the vault gets a note of the same name later\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics/Delta.md").read_text(), "written in the collective first\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual(res.kept, ["topics/Delta.md"])
+        (self.src / "topics/Delta.md").unlink()
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Delta.md").exists())  # never ours, so never deleted
+
+    def test_edited_page_is_not_deleted_with_its_source(self):
+        self.run_main("--init")
+        self.run_main()
+        page = self.dst / "topics/beta-note.md"
+        page.write_text("our page, then edited by hand")
+        (self.src / "topics/beta-note.md").unlink()
+        self.run_main()
+        self.assertEqual(page.read_text(), "our page, then edited by hand")
+        self.assertNotIn("topics/beta-note.md", json.loads((self.dst / P.MANIFEST).read_text())["files"])
+        self.run_main()
+        self.assertTrue(page.exists())
+
+    def test_target_from_before_the_manifest(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        write(self.dst, "topics/Stale or by hand.md", "no way to tell which\n")
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Stale or by hand.md").exists())
+        self.assertTrue((self.dst / P.MANIFEST).is_file())
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "topics/Stale or by hand.md").exists())
+
+    def test_delete_guard_counts_our_files_only(self):
+        self.run_main("--init")
+        self.run_main()
+        for i in range(40):
+            write(self.dst, f"By hand/Page {i}.md", "x\n")
+        for p in list((self.src / "topics").rglob("*.md")) + [self.src / "elsewhere/Shared.md"]:
+            p.unlink()
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(len(list((self.dst / "By hand").iterdir())), 40)
+
+    def test_stopped_run_leaves_no_strangers(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.src, "topics/New one.md", "one\n")
+        write(self.src, "topics/New two.md", "two\n")
+        real, calls = P._write_atomic, []
+
+        def failing(dest, data, uid, gid):
+            calls.append(dest.name)
+            if len(calls) == 3:  # the manifest and one page are written, then the disk fails
+                raise OSError("disk full")
+            real(dest, data, uid, gid)
+
+        with mock.patch.object(P, "_write_atomic", failing), self.assertRaises(OSError):
+            self.run_main()
+        self.assertEqual(calls[0], P.MANIFEST)
+        self.assertTrue((self.dst / calls[1]).exists() or (self.dst / "topics" / calls[1]).exists())
+        self.assertEqual(self.run_main(), 0)
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.kept, res.foreign), ([], [], 0))
+        self.assertTrue((self.dst / "topics/New two.md").exists())
+
+    def fail_at(self, n):
+        real, calls = P._write_atomic, []
+
+        def failing(dest, data, uid, gid):
+            calls.append(dest.name)
+            if len(calls) == n:
+                raise OSError("disk full")
+            real(dest, data, uid, gid)
+
+        with mock.patch.object(P, "_write_atomic", failing), self.assertRaises(OSError):
+            self.run_main()
+        return calls
+
+    def test_page_written_by_hand_after_a_stopped_run_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.src, "topics/New one.md", "one\n")
+        write(self.src, "topics/New two.md", "two\n")
+        calls = self.fail_at(3)  # the manifest, one page, then the disk fails
+        missing = "New two.md" if calls[1] == "New one.md" else "New one.md"
+        self.assertFalse((self.dst / "topics" / missing).exists())
+        write(self.dst, f"topics/{missing}", "a person wrote this while the run was down\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics" / missing).read_text(), "a person wrote this while the run was down\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual(res.kept, [f"topics/{missing}"])
+
+    def test_stopped_run_does_not_orphan_a_changed_page(self):
+        self.run_main("--init")
+        self.run_main()
+        old = (self.dst / "topics/beta-note.md").read_bytes()
+        write(self.src, "topics/beta-note.md", "changed in the vault\n")
+        calls = self.fail_at(2)  # the manifest is written, the page is not
+        self.assertEqual(calls, [P.MANIFEST, "beta-note.md"])
+        self.assertEqual((self.dst / "topics/beta-note.md").read_bytes(), old)
+        self.assertIn("topics/beta-note.md", json.loads((self.dst / P.MANIFEST).read_text())["pending"])
+        (self.src / "topics/beta-note.md").unlink()
+        self.assertEqual(self.run_main(), 0)
+        self.assertFalse((self.dst / "topics/beta-note.md").exists())  # still ours, so deleted with its source
+
+    def test_dry_run_shows_the_list_when_the_guard_would_refuse(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        for i in range(40):
+            write(self.dst, f"Old/Page {i}.md", "left by an earlier run\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="all")
+        self.assertEqual(len(res.adopted), 40)
+        self.assertTrue(res.refusal)
+        self.assertEqual(self.run_main("--adopt-all", "--dry-run"), 1)
+        with self.assertRaises(SystemExit):
+            self.run_main("--adopt-all")
+        self.assertEqual(len(list((self.dst / "Old").iterdir())), 40)
+
+    def test_old_target_claims_no_folders(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        (self.dst / "topics/Empty by hand").mkdir()
+        (self.src / "topics/deep/Gamma.md").unlink()
+        self.run_main()
+        self.assertTrue((self.dst / "topics/deep/Gamma.md").exists())  # no source path, so not claimed
+        self.assertEqual(json.loads((self.dst / P.MANIFEST).read_text())["dirs"], [])
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "topics/deep").exists())  # asked for by hand: page and its folder go
+        self.assertTrue((self.dst / "topics/Empty by hand").is_dir())  # holds no file of ours, so it stays
+
+    def test_banner_quoted_in_a_hand_written_page_does_not_claim_it(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        page = self.dst / "topics/Alpha.md"
+        page.write_text("My notes.\n\n> **Read-only projection.** Source: `x` in the vault. I copied this line.\n")
+        self.run_main()
+        self.assertTrue(page.read_text().startswith("My notes."))
+
+    def test_old_target_keeps_a_hand_written_page_on_a_source_path(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        page = self.dst / "topics/Alpha.md"
+        page.write_text("written by hand, no banner")
+        self.run_main()
+        self.assertEqual(page.read_text(), "written by hand, no banner")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="source-paths")
+        self.assertEqual((res.adopted, res.written), (["topics/Alpha.md"], ["topics/Alpha.md"]))
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="all")
+        self.assertEqual(res.adopted, ["topics/Alpha.md"])
+        self.assertEqual(page.read_text(), "written by hand, no banner")
+        self.run_main("--adopt-source-paths")
+        self.assertIn("Read-only projection", page.read_text())
+
+    def test_hand_made_folder_survives_our_pages_coming_and_going(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "topics/Projects").mkdir()
+        write(self.src, "topics/Projects/X.md", "x\n")
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Projects/X.md").exists())
+        (self.src / "topics/Projects/X.md").unlink()
+        self.run_main()
+        self.assertFalse((self.dst / "topics/Projects/X.md").exists())
+        self.assertTrue((self.dst / "topics/Projects").is_dir())  # a person made it, so it stays, empty or not
+
+    def test_folder_or_file_in_the_way_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "topics/Epsilon.md").mkdir()  # a folder where a page would go
+        write(self.dst, "topics/sub", "a file where a folder is needed\n")
+        write(self.src, "topics/Epsilon.md", "e\n")
+        write(self.src, "topics/sub/Zeta.md", "z\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertTrue((self.dst / "topics/Epsilon.md").is_dir())
+        self.assertEqual((self.dst / "topics/sub").read_text(), "a file where a folder is needed\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertIn("topics/Epsilon.md", res.kept)
+        self.assertIn("topics/sub/Zeta.md", res.kept)
+
+    def test_other_spelling_of_a_source_path_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "topics/Delta.md", "written by hand\n")
+        if not (self.dst / "topics/delta.md").exists():
+            self.skipTest("this file system tells Delta.md and delta.md apart")
+        write(self.src, "topics/delta.md", "from the vault\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics/Delta.md").read_text(), "written by hand\n")
+
+    def test_symbolic_link_inside_the_target_stops_the_run(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "By hand").mkdir()
+        (self.dst / "topics/linked").symlink_to(self.dst / "By hand", target_is_directory=True)
+        write(self.src, "topics/linked/Eta.md", "eta\n")
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(list((self.dst / "By hand").iterdir()), [])
+
+    def guarded_target_with_a_hand_page(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        on_source_path = self.dst / "topics/Alpha.md"
+        on_source_path.write_text("a person rewrote this page")
+        (self.dst / P.MANIFEST).unlink()  # the state in which an operator reaches for an adopt flag
+        marker = self.dst / P.MARKER
+        marker.write_text(marker.read_text() + P.PEOPLE_WRITE + "\n")
+        return on_source_path
+
+    def test_adopt_all_refuses_a_target_where_people_write(self):
+        page = self.guarded_target_with_a_hand_page()
+        for extra in ([], ["--dry-run"]):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_main("--adopt-all", *extra)
+            self.assertIn("people write", str(cm.exception))
+        self.assertEqual((self.dst / "By hand/Mine.md").read_text(), "a person wrote this\n")
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+        self.assertEqual(self.run_main(), 0)  # a run without the flag still works and still spares them
+        self.assertEqual((self.dst / "By hand/Mine.md").read_text(), "a person wrote this\n")
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+
+    def test_adopt_source_paths_refuses_a_target_where_people_write(self):
+        page = self.guarded_target_with_a_hand_page()
+        for extra in ([], ["--dry-run"]):
+            with self.assertRaises(SystemExit):
+                self.run_main("--adopt-source-paths", *extra)
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+
+    def test_people_write_in_the_config_guards_too_and_init_marks_it(self):
+        self.cfg_path.write_text(self.cfg_path.read_text() + "people_write = true\n")
+        self.run_main("--init")
+        self.assertIn(P.PEOPLE_WRITE, (self.dst / P.MARKER).read_text().splitlines())
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        for flag in ("--adopt-all", "--adopt-source-paths"):
+            with self.assertRaises(SystemExit):
+                self.run_main(flag)
+        self.assertTrue((self.dst / "By hand/Mine.md").exists())
+
+    def test_adopt_all_without_the_guard_does_delete(self):
+        # The reason for the guard: one hand page among many of ours is below the delete brake.
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "By hand/Mine.md").exists())
+
+    def test_one_page_for_a_name_in_two_unicode_forms(self):
+        import unicodedata
+        nfd, nfc_name = unicodedata.normalize("NFD", "Café.md"), unicodedata.normalize("NFC", "Café.md")
+        self.assertNotEqual(nfd, nfc_name)
+        write(self.src, f"topics/{nfc_name}", "coffee\n")
+        self.run_main("--init")
+        self.run_main()
+        cafes = [n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")]
+        self.assertEqual(cafes, [nfc_name])
+        os.rename(self.src / "topics" / nfc_name, self.src / "topics" / "tmp.md")
+        os.rename(self.src / "topics" / "tmp.md", self.src / "topics" / nfd)  # as a macOS checkout hands it over
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.deleted, res.kept), ([], [], []))
+        self.run_main()
+        self.assertEqual([n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")], [nfc_name])
+        self.assertIn(f"topics/{nfc_name}", json.loads((self.dst / P.MANIFEST).read_text())["files"])
+
+    def test_page_spelled_decomposed_on_disk_is_updated_in_place(self):
+        import unicodedata
+        nfd, nfc_name = unicodedata.normalize("NFD", "Café.md"), unicodedata.normalize("NFC", "Café.md")
+        write(self.src, f"topics/{nfc_name}", "coffee\n")
+        self.run_main("--init")
+        self.run_main()
+        os.rename(self.dst / "topics" / nfc_name, self.dst / "topics" / "tmp.md")
+        os.rename(self.dst / "topics" / "tmp.md", self.dst / "topics" / nfd)
+        write(self.src, f"topics/{nfc_name}", "tea\n")
+        self.run_main()
+        cafes = [n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")]
+        self.assertEqual(len(cafes), 1)  # no second page beside the first
+        self.assertIn("tea", (self.dst / "topics" / cafes[0]).read_text())
+
+    def test_broken_manifest_stops_the_run(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).write_text("{not json")
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_nothing_is_touched_outside_the_target(self):
+        self.run_main("--init")
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        with self.assertRaises(SystemExit):
+            P.inside(self.dst, "../outside/x.md")
+        with self.assertRaises(SystemExit):
+            P.inside(self.dst, str(outside / "x.md"))
+        (self.dst / "topics").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(P.inside(self.dst, "a/b.md"), self.dst / "a/b.md")
 
     def test_last_ok_written(self):
         last = Path(self.tmp.name) / "LAST_OK"
