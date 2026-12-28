@@ -376,11 +376,51 @@ class TestSync(Fixture):
     def test_stopped_run_does_not_orphan_a_changed_page(self):
         self.run_main("--init")
         self.run_main()
-        write(self.src, "topics/Secret Plan.md", "changed in the vault\n")
-        self.fail_at(2)  # the manifest is written, the page is not
-        (self.src / "topics/Secret Plan.md").unlink()
+        old = (self.dst / "topics/beta-note.md").read_bytes()
+        write(self.src, "topics/beta-note.md", "changed in the vault\n")
+        calls = self.fail_at(2)  # the manifest is written, the page is not
+        self.assertEqual(calls, [P.MANIFEST, "beta-note.md"])
+        self.assertEqual((self.dst / "topics/beta-note.md").read_bytes(), old)
+        self.assertIn("topics/beta-note.md", json.loads((self.dst / P.MANIFEST).read_text())["pending"])
+        (self.src / "topics/beta-note.md").unlink()
         self.assertEqual(self.run_main(), 0)
-        self.assertFalse((self.dst / "topics/Secret Plan.md").exists())  # still ours, so deleted with its source
+        self.assertFalse((self.dst / "topics/beta-note.md").exists())  # still ours, so deleted with its source
+
+    def test_dry_run_shows_the_list_when_the_guard_would_refuse(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        for i in range(40):
+            write(self.dst, f"Old/Page {i}.md", "left by an earlier run\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="all")
+        self.assertEqual(len(res.adopted), 40)
+        self.assertTrue(res.refusal)
+        self.assertEqual(self.run_main("--adopt-all", "--dry-run"), 1)
+        with self.assertRaises(SystemExit):
+            self.run_main("--adopt-all")
+        self.assertEqual(len(list((self.dst / "Old").iterdir())), 40)
+
+    def test_old_target_claims_no_folders(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        (self.dst / "topics/Empty by hand").mkdir()
+        (self.src / "topics/deep/Gamma.md").unlink()
+        self.run_main()
+        self.assertTrue((self.dst / "topics/deep/Gamma.md").exists())  # no source path, so not claimed
+        self.assertEqual(json.loads((self.dst / P.MANIFEST).read_text())["dirs"], [])
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "topics/deep").exists())  # asked for by hand: page and its folder go
+        self.assertTrue((self.dst / "topics/Empty by hand").is_dir())  # holds no file of ours, so it stays
+
+    def test_banner_quoted_in_a_hand_written_page_does_not_claim_it(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        page = self.dst / "topics/Alpha.md"
+        page.write_text("My notes.\n\n> **Read-only projection.** Source: `x` in the vault. I copied this line.\n")
+        self.run_main()
+        self.assertTrue(page.read_text().startswith("My notes."))
 
     def test_old_target_keeps_a_hand_written_page_on_a_source_path(self):
         self.run_main("--init")

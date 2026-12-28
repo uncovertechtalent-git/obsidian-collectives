@@ -660,6 +660,7 @@ class SyncResult:
     foreign: int = 0
     # With --adopt-source-paths or --adopt-all: files with no manifest entry that the run overwrites or deletes.
     adopted: list[str] = field(default_factory=list)
+    refusal: str = ""  # set when the delete guard stops the run
 
 
 def existing_files(target: Path) -> dict[str, Path]:
@@ -769,7 +770,8 @@ def _banner_prefix(cfg: Config) -> bytes:
 
 
 def _claim(cfg: Config, proj: Projection, have: dict[str, Path], manifest: Manifest | None, adopt: str) -> dict[str, str]:
-    """Which files in the target are ours: path to the hash we wrote, or "" when unknown."""
+    """Which files in the target are ours: path to the hash we wrote. A file claimed without a
+    manifest entry gets the hash of what it holds now."""
     ours: dict[str, str] = {}
     if manifest is not None:
         ours.update({rel: h for rel, h in manifest.files.items() if rel in have})
@@ -786,29 +788,28 @@ def _claim(cfg: Config, proj: Projection, have: dict[str, Path], manifest: Manif
             if rel not in proj.files:
                 continue
             data = have[rel].read_bytes()
-            if data == proj.files[rel] or (prefix and prefix in data[:4096]):
-                ours[rel] = ""
-    if adopt == "source-paths":
-        ours.update({rel: ours.get(rel, "") for rel in have if rel in proj.files})
-    elif adopt == "all":
-        ours.update({rel: ours.get(rel, "") for rel in have})
+            if data == proj.files[rel] or (prefix and data.lstrip().startswith(prefix)):
+                ours[rel] = _sha(data)
+    if adopt:
+        for rel in have:
+            if rel not in ours and (adopt == "all" or rel in proj.files):
+                ours[rel] = _sha(have[rel].read_bytes())
     return ours
 
 
 def _claim_dirs(target: Path, have: dict[str, Path], ours: dict[str, str], manifest: Manifest | None, adopt: str) -> set[str]:
-    if manifest is not None and adopt != "all":
-        return {d for d in manifest.dirs if (target / d).is_dir()}
-    # No record of who made which folder: a folder is ours when it holds files and all of them are ours.
+    recorded = {d for d in (manifest.dirs if manifest else []) if (target / d).is_dir()}
+    if adopt != "all":
+        # Without a record nobody can tell who made a folder, so none is claimed.
+        return recorded
+    # Asked for by hand: a folder is ours when it holds files and all of them are ours.
     inside_dir: dict[str, list[str]] = defaultdict(list)
     for rel in have:
         d = posixpath.dirname(rel)
         while d:
             inside_dir[d].append(rel)
             d = posixpath.dirname(d)
-    dirs = {d for d, files in inside_dir.items() if all(f in ours for f in files)}
-    if manifest is not None:
-        dirs |= {d for d in manifest.dirs if (target / d).is_dir()}
-    return dirs
+    return recorded | {d for d, files in inside_dir.items() if all(f in ours for f in files)}
 
 
 def sync(cfg: Config, proj: Projection, dry_run: bool, adopt: str = "") -> SyncResult:
@@ -835,20 +836,25 @@ def sync(cfg: Config, proj: Projection, dry_run: bool, adopt: str = "") -> SyncR
 
     deleted, released = [], []
     for rel in sorted(set(ours) - set(proj.files)):
-        if ours[rel] and _sha(have[rel].read_bytes()) != ours[rel]:
+        if _sha(have[rel].read_bytes()) != ours[rel]:
             released.append(rel)  # edited by hand since we wrote it: not ours to delete
             continue
         deleted.append(rel)
+    refusal = ""
     if ours and len(deleted) > cfg.max_delete_fraction * len(ours):
-        raise SystemExit(
+        refusal = (
             f"refusing to delete {len(deleted)} of {len(ours)} files this tool wrote "
             f"(max_delete_fraction {cfg.max_delete_fraction}); check the source"
         )
+    for d in our_dirs:
+        inside(target, d)
     foreign = len(set(have) - set(ours)) + len(released)
     adopted = sorted(rel for rel in written + deleted if adopt and rel in have and (manifest is None or rel not in manifest.files))
-    result = SyncResult(written, deleted, unchanged, kept, released, foreign, adopted)
+    result = SyncResult(written, deleted, unchanged, kept, released, foreign, adopted, refusal)
     if dry_run:
-        return result
+        return result  # with the refusal in it, so the caller can still show what the run would do
+    if refusal:
+        raise SystemExit(refusal)
 
     uid = gid = None
     if cfg.owner:
@@ -974,6 +980,9 @@ def main(argv: list[str] | None = None) -> int:
     for rel in res.released:
         print(f"not deleted, edited by hand since it was written: {rel}", file=sys.stderr)
     if args.dry_run:
+        if res.refusal:
+            print(f"a real run would stop: {res.refusal}", file=sys.stderr)
+            return 1
         return 0
     if cfg.post_command and (res.written or res.deleted):
         r = subprocess.run(shlex.split(cfg.post_command))

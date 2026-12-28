@@ -89,7 +89,7 @@ The folder of a collective is named by a number that `collectives:create` does n
 People can write pages in a collective that this tool also writes to. The tool changes a file only when its manifest says the tool wrote it. The rules:
 
 - A file with no manifest entry is not overwritten and not deleted. This holds for pages and for attachments.
-- A folder is removed only when the tool made it and it is empty. A folder a person made stays, also when it is empty and also when the tool's pages in it come and go.
+- A folder is removed only when the manifest lists it as made by the tool and it is empty. A folder a person made stays, also when it is empty and also when the tool's pages in it come and go.
 - When the vault produces a page on a path that something else holds, the run leaves that path alone and says so on stderr (`not written, a file or folder of somebody else holds the path`). This covers a hand-written page of the same name, the same name in another spelling on a file system that ignores case, a folder where the page would go, and a file where a folder is needed. `last_ok` counts these as `kept`.
 - A page the tool wrote is overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
 - A run that stops halfway leaves a manifest that names what it was about to write, with the hash of the new content. The next run takes a file on such a path as its own only when the old manifest entry or that hash says so.
@@ -98,18 +98,21 @@ People can write pages in a collective that this tool also writes to. The tool c
 
 ### A target from before the manifest
 
-A target with the marker and no manifest was written by an older version, or lost its manifest. The first run then treats a file as its own only when it sits on a path the source produces and either equals the projection or carries the fixed start of the configured banner. Every other file is left alone and counted under `files of others left alone`. Two things follow, and each has a flag for one run by hand:
+A target with the marker and no manifest was written by an older version, or lost its manifest. The first run then treats a file as its own only when it sits on a path the source produces and either equals the projection or begins with the fixed start of the configured banner. It claims no folder. Every other file is left alone and counted under `files of others left alone`. Two things follow, and each has a flag for one run by hand:
 
-- Pages of earlier runs whose source is gone stay, and so do folders that hold them. In a collective where no person has written, `--adopt-all` treats every file now in the target as written by the tool, so those pages are deleted.
+- Pages of earlier runs whose source is gone stay, and so do folders that hold them. In a collective where no person has written, `--adopt-all` treats every file now in the target as written by the tool, so those pages are deleted. It also treats a folder as made by the tool when the folder holds files and all of them are the tool's, also a folder a person made.
 - Pages of earlier runs that carry another banner than today's config are kept and not updated. `--adopt-source-paths` treats every file on a path the source produces as written by the tool, so they are overwritten. A hand-written page on such a path is overwritten too.
 
-Run either flag with `--dry-run` first. The report lists every file the flag would overwrite or delete (`adopted, would be overwritten`, `adopted, would be deleted`); read that list before the real run. Neither flag belongs in a timer.
+Run either flag with `--dry-run` first. The report lists every file the flag would overwrite or delete (`adopted, would be overwritten`, `adopted, would be deleted`); read that list before the real run. When the delete guard would stop the real run, the dry run still prints the list, says so, and ends with status 1. Neither flag belongs in a timer.
 
 ### Known limits
 
 - Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
 - The check and the write are two steps. A person who creates a page on a path in the moment between them loses it to the run.
-- A folder that an older version made and that a later run empties stays, because nothing records who made it. `--adopt-all` clears such folders.
+- A folder that an older version made and that a later run empties stays, because nothing records who made it. `--adopt-all` clears such a folder as long as it still holds a page.
+- A person who deletes a folder the tool made and makes a folder of the same name gets a folder the manifest still lists as the tool's. It is removed when it is empty after a run.
+- A note renamed in the vault only by upper and lower case, on a file system that ignores case: the first run reports the new path as held and deletes the old page, the next run writes the new one.
+- A run that is killed can leave a `.tmp-` file, or a folder it had just made and not yet recorded. Both then count as files of others and stay.
 
 ## Tests
 
