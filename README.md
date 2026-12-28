@@ -94,6 +94,7 @@ People can write pages in a collective that this tool also writes to. The tool c
 - A page the tool wrote is overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
 - A run that stops halfway leaves a manifest that names what it was about to write, with the hash of the new content. The next run takes a file on such a path as its own only when the old manifest entry or that hash says so.
 - A symbolic link on a path the tool would write or delete stops the run before any change.
+- Names are compared in one Unicode form (NFC), and new pages are written in it. A note that a macOS checkout hands over with decomposed letters and the page on the server are one page. Two files in the target whose names differ only in Unicode form are both left alone.
 - A broken manifest stops the run. Repair it or restore it from a backup.
 
 ### A target from before the manifest
@@ -102,6 +103,8 @@ A target with the marker and no manifest was written by an older version, or los
 
 - Pages of earlier runs whose source is gone stay, and so do folders that hold them. In a collective where no person has written, `--adopt-all` treats every file now in the target as written by the tool, so those pages are deleted. It also treats a folder as made by the tool when the folder holds files and all of them are the tool's, also a folder a person made.
 - Pages of earlier runs that carry another banner than today's config are kept and not updated. `--adopt-source-paths` treats every file on a path the source produces as written by the tool, so they are overwritten. A hand-written page on such a path is overwritten too.
+
+**Neither flag works on a collective where people write.** Both would destroy hand-written pages: `--adopt-all` deletes them, and the delete guard does not help, because a few hand pages among many of the tool's stay below it; `--adopt-source-paths` overwrites one that sits on a source path. So mark such a target: set `people_write = true` in the config, or put the word `people_write` on a line of its own in the target's `.obsidian-collectives-target` file (`--init` writes it when the config has the key). With either mark both flags stop before they read anything, also in a dry run. The mark in the marker file holds whichever config a run uses.
 
 Run either flag with `--dry-run` first. The report lists every file the flag would overwrite or delete (`adopted, would be overwritten`, `adopted, would be deleted`); read that list before the real run. When the delete guard would stop the real run, the dry run still prints the list, says so, and ends with status 1. Neither flag belongs in a timer.
 

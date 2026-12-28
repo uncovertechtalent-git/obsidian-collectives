@@ -53,3 +53,9 @@ last_ok = "/var/lib/obsidian-collectives/LAST_OK"
 # Refuse a run that would delete more than this share of the files this tool wrote into the target.
 # Files it did not write are never deleted, whatever this says.
 max_delete_fraction = 0.5
+
+# People write pages by hand in this collective. The flags --adopt-all and
+# --adopt-source-paths then refuse this target, because they would delete or
+# overwrite those pages. The word people_write on a line of its own in the
+# target's .obsidian-collectives-target file does the same.
+# people_write = true

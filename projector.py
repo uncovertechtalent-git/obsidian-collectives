@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from urllib.parse import quote
 
 MARKER = ".obsidian-collectives-target"
 MANIFEST = ".obsidian-collectives-manifest.json"
+PEOPLE_WRITE = "people_write"  # a line in the marker file, or a config key
 ASSET_DIR = ".vault-assets"
 INDEX = "Readme.md"
 NOTE_EXT = ".md"
@@ -82,6 +84,9 @@ class Config:
     post_command: str = ""
     last_ok: str = ""
     max_delete_fraction: float = 0.5
+    # People write pages in this collective by hand. The adopt flags then refuse the target.
+    # The same word as a line of its own in the target's marker file has the same effect.
+    people_write: bool = False
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -438,7 +443,14 @@ class Resolver:
         return self._nearest(cands, from_path) if cands else None
 
 
+def nfc(path: str) -> str:
+    """One Unicode form for every name, so a note from a system that stores names decomposed
+    (a macOS checkout) and the same page on the server count as one path."""
+    return unicodedata.normalize("NFC", path)
+
+
 def rel_link(from_dest: str, to_dest: str) -> str:
+    from_dest, to_dest = nfc(from_dest), nfc(to_dest)
     rel = posixpath.relpath(to_dest, posixpath.dirname(from_dest) or ".")
     return quote(rel, safe="/#.-_~()")
 
@@ -449,6 +461,7 @@ def page_link(cfg: "Config", from_dest: str, to_dest: str) -> str:
     so file-relative links only work for other readers."""
     if not cfg.collective_url:
         return rel_link(from_dest, to_dest)
+    to_dest = nfc(to_dest)
     if posixpath.basename(to_dest) == INDEX:
         path = posixpath.dirname(to_dest)
     else:
@@ -544,7 +557,7 @@ def render(cfg: Config, note: Note, resolver: Resolver, commit: str, stats: Rend
         out_lines.append("".join(parts))
     body = "\n".join(out_lines).rstrip() + "\n"
 
-    head = [cfg.banner.format(path=note.src, commit=f" at commit `{commit}`" if commit else "")]
+    head = [cfg.banner.format(path=nfc(note.src), commit=f" at commit `{commit}`" if commit else "")]
     if cfg.frontmatter == "summary":
         bits = []
         for key in cfg.summary_keys:
@@ -641,7 +654,7 @@ def project(cfg: Config) -> Projection:
             if d == "" and cfg.title:
                 text = text.replace("# Vault", f"# {cfg.title}", 1)
             files[idx] = text.encode()
-    return Projection(files, sel, stats, commit)
+    return Projection({nfc(k): v for k, v in sorted(files.items())}, sel, stats, commit)
 
 
 # --------------------------------------------------------------------------- sync
@@ -663,7 +676,10 @@ class SyncResult:
     refusal: str = ""  # set when the delete guard stops the run
 
 
-def existing_files(target: Path) -> dict[str, Path]:
+def existing_files(target: Path, clashes: set[str] | None = None) -> dict[str, Path]:
+    """Every file in the target, keyed by its path in NFC, with the path as the disk has it.
+    Two files whose names differ only in Unicode form land in clashes; nobody can tell them apart
+    by name, so the caller leaves both alone."""
     out = {}
     for dirpath, dirnames, filenames in os.walk(target):
         rel_dir = Path(dirpath).relative_to(target).as_posix()
@@ -674,7 +690,10 @@ def existing_files(target: Path) -> dict[str, Path]:
         for f in filenames:
             if rel_dir == "" and f in (MARKER, MANIFEST):
                 continue
-            out[posixpath.join(rel_dir, f) if rel_dir else f] = Path(dirpath, f)
+            key = nfc(posixpath.join(rel_dir, f) if rel_dir else f)
+            if key in out and clashes is not None:
+                clashes.add(key)
+            out.setdefault(key, Path(dirpath, f))
     return out
 
 
@@ -749,6 +768,17 @@ def inside(target: Path, rel: str) -> Path:
     return p
 
 
+def people_write(cfg: Config) -> bool:
+    """True when the config or the target's marker file says that people write pages there."""
+    if cfg.people_write:
+        return True
+    try:
+        lines = (cfg.target / MARKER).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    return any(line.strip() == PEOPLE_WRITE for line in lines)
+
+
 def _blocked(target: Path, rel: str, have: dict[str, Path]) -> bool:
     """True when something we do not know holds the path: a folder where the page would go, a
     file where a folder is needed, or a file the listing shows under another spelling (a file
@@ -818,9 +848,20 @@ def sync(cfg: Config, proj: Projection, dry_run: bool, adopt: str = "") -> SyncR
         raise SystemExit(
             f"{target}: no {MARKER} file. Create it once by hand (run with --init) to mark this folder as a projection target."
         )
-    have = existing_files(target)
+    if adopt and people_write(cfg):
+        raise SystemExit(
+            f"{target}: people write pages here ({PEOPLE_WRITE} in the config or the marker file). "
+            "The adopt flags would overwrite or delete their pages, so they are refused for this target."
+        )
+    clashes: set[str] = set()
+    have = existing_files(target, clashes)
     manifest = read_manifest(target)
+    if manifest is not None:
+        manifest.files = {nfc(k): v for k, v in manifest.files.items()}
+        manifest.pending = {nfc(k): v for k, v in manifest.pending.items()}
     ours = _claim(cfg, proj, have, manifest, adopt)
+    for rel in clashes:
+        ours.pop(rel, None)  # two files under one name: neither is touched
     our_dirs = _claim_dirs(target, have, ours, manifest, adopt)
 
     written, kept, unchanged = [], [], 0
@@ -860,7 +901,20 @@ def sync(cfg: Config, proj: Projection, dry_run: bool, adopt: str = "") -> SyncR
     if cfg.owner:
         uid, gid = (int(x) for x in cfg.owner.split(":"))
     # Every path is checked before the first change, so a refusal leaves the target as it was.
-    dests = {rel: inside(target, rel) for rel in written + deleted}
+    # A file that exists is addressed as the disk spells it, a new one below the folders as they are spelled.
+    spelled = {nfc(p.parent.relative_to(target).as_posix()): p.parent for p in have.values()}
+
+    def dest_of(rel: str) -> Path:
+        if rel in have:
+            return inside(target, have[rel].relative_to(target).as_posix())
+        d, tail = posixpath.dirname(rel), [posixpath.basename(rel)]
+        while d and d not in spelled:
+            d, last = posixpath.split(d)
+            tail.insert(0, last)
+        base = spelled[d].relative_to(target).as_posix() if d else ""
+        return inside(target, posixpath.join(base, *tail) if base not in ("", ".") else posixpath.join(*tail))
+
+    dests = {rel: dest_of(rel) for rel in written + deleted}
     kept_set = set(kept)
     new_hash = {rel: _sha(data) for rel, data in proj.files.items() if rel not in kept_set}
     # The manifest goes first. It keeps the old entries and names what is about to be written
@@ -958,7 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.init:
         cfg.target.mkdir(parents=True, exist_ok=True)
         (cfg.target / MARKER).write_text("obsidian-collectives writes pages into this folder. The files it wrote are listed in "
-            f"{MANIFEST}; edits to those are overwritten. Other files are left alone.\n")
+            f"{MANIFEST}; edits to those are overwritten. Other files are left alone.\n"
+            + (f"{PEOPLE_WRITE}\n" if cfg.people_write else ""))
         print(f"marked {cfg.target}")
         return 0
 

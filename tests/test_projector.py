@@ -484,6 +484,86 @@ class TestSync(Fixture):
             self.run_main()
         self.assertEqual(list((self.dst / "By hand").iterdir()), [])
 
+    def guarded_target_with_a_hand_page(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        on_source_path = self.dst / "topics/Alpha.md"
+        on_source_path.write_text("a person rewrote this page")
+        (self.dst / P.MANIFEST).unlink()  # the state in which an operator reaches for an adopt flag
+        marker = self.dst / P.MARKER
+        marker.write_text(marker.read_text() + P.PEOPLE_WRITE + "\n")
+        return on_source_path
+
+    def test_adopt_all_refuses_a_target_where_people_write(self):
+        page = self.guarded_target_with_a_hand_page()
+        for extra in ([], ["--dry-run"]):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_main("--adopt-all", *extra)
+            self.assertIn("people write", str(cm.exception))
+        self.assertEqual((self.dst / "By hand/Mine.md").read_text(), "a person wrote this\n")
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+        self.assertEqual(self.run_main(), 0)  # a run without the flag still works and still spares them
+        self.assertEqual((self.dst / "By hand/Mine.md").read_text(), "a person wrote this\n")
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+
+    def test_adopt_source_paths_refuses_a_target_where_people_write(self):
+        page = self.guarded_target_with_a_hand_page()
+        for extra in ([], ["--dry-run"]):
+            with self.assertRaises(SystemExit):
+                self.run_main("--adopt-source-paths", *extra)
+        self.assertEqual(page.read_text(), "a person rewrote this page")
+
+    def test_people_write_in_the_config_guards_too_and_init_marks_it(self):
+        self.cfg_path.write_text(self.cfg_path.read_text() + "people_write = true\n")
+        self.run_main("--init")
+        self.assertIn(P.PEOPLE_WRITE, (self.dst / P.MARKER).read_text().splitlines())
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        for flag in ("--adopt-all", "--adopt-source-paths"):
+            with self.assertRaises(SystemExit):
+                self.run_main(flag)
+        self.assertTrue((self.dst / "By hand/Mine.md").exists())
+
+    def test_adopt_all_without_the_guard_does_delete(self):
+        # The reason for the guard: one hand page among many of ours is below the delete brake.
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "By hand/Mine.md", "a person wrote this\n")
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "By hand/Mine.md").exists())
+
+    def test_one_page_for_a_name_in_two_unicode_forms(self):
+        import unicodedata
+        nfd, nfc_name = unicodedata.normalize("NFD", "Café.md"), unicodedata.normalize("NFC", "Café.md")
+        self.assertNotEqual(nfd, nfc_name)
+        write(self.src, f"topics/{nfc_name}", "coffee\n")
+        self.run_main("--init")
+        self.run_main()
+        cafes = [n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")]
+        self.assertEqual(cafes, [nfc_name])
+        os.rename(self.src / "topics" / nfc_name, self.src / "topics" / "tmp.md")
+        os.rename(self.src / "topics" / "tmp.md", self.src / "topics" / nfd)  # as a macOS checkout hands it over
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.deleted, res.kept), ([], [], []))
+        self.run_main()
+        self.assertEqual([n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")], [nfc_name])
+        self.assertIn(f"topics/{nfc_name}", json.loads((self.dst / P.MANIFEST).read_text())["files"])
+
+    def test_page_spelled_decomposed_on_disk_is_updated_in_place(self):
+        import unicodedata
+        nfd, nfc_name = unicodedata.normalize("NFD", "Café.md"), unicodedata.normalize("NFC", "Café.md")
+        write(self.src, f"topics/{nfc_name}", "coffee\n")
+        self.run_main("--init")
+        self.run_main()
+        os.rename(self.dst / "topics" / nfc_name, self.dst / "topics" / "tmp.md")
+        os.rename(self.dst / "topics" / "tmp.md", self.dst / "topics" / nfd)
+        write(self.src, f"topics/{nfc_name}", "tea\n")
+        self.run_main()
+        cafes = [n for n in os.listdir(self.dst / "topics") if n.startswith("Caf")]
+        self.assertEqual(len(cafes), 1)  # no second page beside the first
+        self.assertIn("tea", (self.dst / "topics" / cafes[0]).read_text())
+
     def test_broken_manifest_stops_the_run(self):
         self.run_main("--init")
         self.run_main()
