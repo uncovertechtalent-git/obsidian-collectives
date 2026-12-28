@@ -1,6 +1,6 @@
 # obsidian-collectives
 
-Project an Obsidian vault into a [Nextcloud Collectives](https://apps.nextcloud.com/apps/collectives) collective, one way. The vault stays the source; the collective is a read view that a timer keeps in step. Edits made in the collective are overwritten on the next run, and pages whose note is gone are deleted.
+Project an Obsidian vault into a [Nextcloud Collectives](https://apps.nextcloud.com/apps/collectives) collective, one way. The vault stays the source for the pages this tool writes, and a timer keeps them in step: edits made to those pages in the collective are overwritten on the next run, and a page whose note is gone is deleted. The tool touches only files it wrote itself, so people can write their own pages in the same collective.
 
 Python 3.11+, standard library only. Tested against Collectives 4.8 on Nextcloud 35.
 
@@ -17,7 +17,7 @@ Each run:
 
 1. Lists the vault's files (`git ls-files` in a git checkout, so untracked and ignored files never leave the vault).
 2. Selects notes: scope (`include`, `include_frontmatter`), then exclusions (`exclude` globs, `exclude_frontmatter`, `exclude_content` regexes, built-in secret patterns). Dot files and folders are always out.
-3. Renders each note as a page and writes only what changed, atomically. Deletes what has no source. Removes empty folders.
+3. Renders each note as a page and writes only what changed, atomically. Deletes pages it wrote whose source is gone, and removes folders that this emptied. Files it did not write are left alone.
 4. Runs `post_command` when something changed, then writes `last_ok` (JSON: time, commit, counts) for a freshness alert.
 
 ## Mapping
@@ -60,7 +60,9 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 ## Safety rails
 
 - The target folder must hold a `.obsidian-collectives-target` marker (made by `--init`). Without it the run stops, so a wrong path cannot be wiped.
-- A run that would delete more than `max_delete_fraction` of the files in the target stops (default 0.5), so an empty or broken checkout does not empty the collective.
+- The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote. Only those files are ever overwritten or deleted. It is written before the pages, so a run that stops halfway leaves no page of its own unlisted. See [Pages written by hand](#pages-written-by-hand).
+- A run that would delete more than `max_delete_fraction` of the files the tool wrote stops (default 0.5), so an empty or broken checkout does not empty the collective.
+- Every path is checked to lie inside the target folder before the first change; a path that leaves it, or a symbolic link, stops the run.
 - Hidden folders that Collectives writes itself (`.attachments.<id>`) are left in place.
 - `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. Run it and read it before the first real run.
 
@@ -81,6 +83,18 @@ systemctl daemon-reload && systemctl enable --now obsidian-collectives.timer
 ```
 
 The folder of a collective is named by a number that `collectives:create` does not print: list `appdata_<instanceid>/collectives/` before and after and take the new number (the instance id is `occ config:system:get instanceid`). Check that the folder holds the collective's landing page (`Readme.md`) before you `--init` it; the first projection replaces that page.
+
+## Pages written by hand
+
+People can write pages in a collective that this tool also writes to. The rules:
+
+- A file that is not in the manifest is never overwritten, moved, or deleted. This holds for pages, for folders (also empty ones), and for attachments.
+- When the vault later produces a page on a path that a hand-written page already holds, the hand-written page stays and the run says so on stderr (`not written, a file of somebody else holds the path`). `last_ok` counts these as `kept`.
+- A page the tool wrote is still overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
+- A target from before the manifest (marker, no manifest): the first run treats as its own only the files the source produces now, and leaves every other file alone. Old pages of earlier runs then stay. When no person has written in that collective, run once with `--adopt-all`: it treats every file now in the target as written by the tool. Run it with `--dry-run` first and read the delete count.
+- A broken manifest stops the run.
+
+Known limits. Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
 
 ## Tests
 

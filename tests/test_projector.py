@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -5,6 +6,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import projector as P  # noqa: E402
@@ -249,6 +251,121 @@ class TestSync(Fixture):
             p.unlink()
         with self.assertRaises(SystemExit):
             self.run_main()
+
+    def test_hand_written_pages_survive(self):
+        self.run_main("--init")
+        self.run_main()
+        mine = self.dst / "topics/Written by hand.md"
+        mine.write_text("a page a person wrote beside ours")
+        folder = self.dst / "Programme"
+        (folder / "Week 1").mkdir(parents=True)
+        (folder / "Readme.md").write_text("a folder a person made")
+        (folder / "Week 1/Readme.md").write_text("a subpage")
+        (self.dst / "Empty by hand").mkdir()
+        self.run_main()
+        (self.src / "topics/deep/Gamma.md").unlink()  # our own folder topics/deep empties
+        self.run_main()
+        self.assertEqual(mine.read_text(), "a page a person wrote beside ours")
+        self.assertEqual((folder / "Readme.md").read_text(), "a folder a person made")
+        self.assertEqual((folder / "Week 1/Readme.md").read_text(), "a subpage")
+        self.assertTrue((self.dst / "Empty by hand").is_dir())
+        self.assertFalse((self.dst / "topics/deep").exists())  # emptied by our deletion, removed
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.deleted, res.kept, res.foreign), ([], [], [], 3))
+        manifest = json.loads((self.dst / P.MANIFEST).read_text())["files"]
+        self.assertNotIn("topics/Written by hand.md", manifest)
+        self.assertNotIn("Programme/Readme.md", manifest)
+        self.assertIn("topics/Alpha.md", manifest)
+
+    def test_hand_written_page_on_a_source_path_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "topics/Delta.md", "written in the collective first\n")
+        write(self.src, "topics/Delta.md", "the vault gets a note of the same name later\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics/Delta.md").read_text(), "written in the collective first\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual(res.kept, ["topics/Delta.md"])
+        (self.src / "topics/Delta.md").unlink()
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Delta.md").exists())  # never ours, so never deleted
+
+    def test_edited_page_is_not_deleted_with_its_source(self):
+        self.run_main("--init")
+        self.run_main()
+        page = self.dst / "topics/beta-note.md"
+        page.write_text("our page, then edited by hand")
+        (self.src / "topics/beta-note.md").unlink()
+        self.run_main()
+        self.assertEqual(page.read_text(), "our page, then edited by hand")
+        self.assertNotIn("topics/beta-note.md", json.loads((self.dst / P.MANIFEST).read_text())["files"])
+        self.run_main()
+        self.assertTrue(page.exists())
+
+    def test_target_from_before_the_manifest(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        write(self.dst, "topics/Stale or by hand.md", "no way to tell which\n")
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Stale or by hand.md").exists())
+        self.assertTrue((self.dst / P.MANIFEST).is_file())
+        self.run_main("--adopt-all")
+        self.assertFalse((self.dst / "topics/Stale or by hand.md").exists())
+
+    def test_delete_guard_counts_our_files_only(self):
+        self.run_main("--init")
+        self.run_main()
+        for i in range(40):
+            write(self.dst, f"By hand/Page {i}.md", "x\n")
+        for p in list((self.src / "topics").rglob("*.md")) + [self.src / "elsewhere/Shared.md"]:
+            p.unlink()
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(len(list((self.dst / "By hand").iterdir())), 40)
+
+    def test_stopped_run_leaves_no_strangers(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.src, "topics/New one.md", "one\n")
+        write(self.src, "topics/New two.md", "two\n")
+        real, calls = P._write_atomic, []
+
+        def failing(dest, data, uid, gid):
+            calls.append(dest.name)
+            if len(calls) == 3:  # the manifest and one page are written, then the disk fails
+                raise OSError("disk full")
+            real(dest, data, uid, gid)
+
+        with mock.patch.object(P, "_write_atomic", failing), self.assertRaises(OSError):
+            self.run_main()
+        self.assertEqual(calls[0], P.MANIFEST)
+        self.assertTrue((self.dst / calls[1]).exists() or (self.dst / "topics" / calls[1]).exists())
+        self.assertEqual(self.run_main(), 0)
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual((res.written, res.kept, res.foreign), ([], [], 0))
+        self.assertTrue((self.dst / "topics/New two.md").exists())
+
+    def test_broken_manifest_stops_the_run(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).write_text("{not json")
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_nothing_is_touched_outside_the_target(self):
+        self.run_main("--init")
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        with self.assertRaises(SystemExit):
+            P.inside(self.dst, "../outside/x.md")
+        with self.assertRaises(SystemExit):
+            P.inside(self.dst, str(outside / "x.md"))
+        (self.dst / "topics").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(P.inside(self.dst, "a/b.md"), self.dst / "a/b.md")
 
     def test_last_ok_written(self):
         last = Path(self.tmp.name) / "LAST_OK"

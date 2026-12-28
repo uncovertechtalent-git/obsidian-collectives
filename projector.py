@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Project an Obsidian vault into a Nextcloud Collectives folder, one way.
 
-The vault is the source. The collective is a read view: every run makes the
-target folder equal to the projection of the vault, so edits made in the
-collective are overwritten and pages whose source note is gone are deleted.
+The vault is the source for the pages this tool writes: every run brings those
+pages in step with the vault, so edits made to them in the collective are
+overwritten and a page whose source note is gone is deleted. The tool keeps a
+list of the files it wrote (the manifest) and touches no other file, so pages
+that people write in the same collective stay as they are.
 
 Python 3.11+, standard library only. See README.md for the mapping rules.
 """
@@ -27,6 +29,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 MARKER = ".obsidian-collectives-target"
+MANIFEST = ".obsidian-collectives-manifest.json"
 ASSET_DIR = ".vault-assets"
 INDEX = "Readme.md"
 NOTE_EXT = ".md"
@@ -649,6 +652,12 @@ class SyncResult:
     written: list[str]
     deleted: list[str]
     unchanged: int
+    # Source pages not written, because a file that this tool did not write holds the path.
+    kept: list[str] = field(default_factory=list)
+    # Pages this tool wrote, edited by hand since, whose source is gone: left in place and no longer ours.
+    released: list[str] = field(default_factory=list)
+    # Files in the target that this tool did not write and does not touch.
+    foreign: int = 0
 
 
 def existing_files(target: Path) -> dict[str, Path]:
@@ -660,57 +669,138 @@ def existing_files(target: Path) -> dict[str, Path]:
         # except the asset folder this tool writes.
         dirnames[:] = [d for d in dirnames if not d.startswith(".") or (rel_dir == "" and d == ASSET_DIR) or rel_dir.startswith(ASSET_DIR)]
         for f in filenames:
-            if rel_dir == "" and f == MARKER:
+            if rel_dir == "" and f in (MARKER, MANIFEST):
                 continue
             out[posixpath.join(rel_dir, f) if rel_dir else f] = Path(dirpath, f)
     return out
 
 
-def sync(cfg: Config, proj: Projection, dry_run: bool) -> SyncResult:
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_manifest(target: Path) -> dict[str, str] | None:
+    """Path to sha256 of every file this tool wrote, or None when the target has no manifest yet."""
+    path = target / MANIFEST
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text())
+        files = raw["files"]
+        if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+            raise ValueError("files must map paths to hashes")
+    except (ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"{path}: unreadable manifest ({e}). Repair or remove it; without it only pages the source produces are treated as ours.")
+    return files
+
+
+def _write_atomic(dest: Path, data: bytes, uid, gid) -> None:
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o644)
+        if uid is not None:
+            os.chown(tmp, uid, gid)
+        os.replace(tmp, dest)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _write_manifest(target: Path, files: dict[str, str], uid, gid) -> None:
+    body = json.dumps({"version": 1, "files": dict(sorted(files.items()))}, indent=0, ensure_ascii=False) + "\n"
+    _write_atomic(target / MANIFEST, body.encode(), uid, gid)
+
+
+def inside(target: Path, rel: str) -> Path:
+    """The path of rel under target, or stop: nothing is written or deleted outside the target folder."""
+    root = target.resolve()
+    dest = target / rel
+    parent = dest.parent.resolve()
+    if posixpath.isabs(rel) or ".." in Path(rel).parts or not (parent == root or root in parent.parents):
+        raise SystemExit(f"refusing to touch {rel!r}: it does not lie inside {target}")
+    if dest.is_symlink():
+        raise SystemExit(f"refusing to touch {rel!r}: it is a symbolic link")
+    return dest
+
+
+def sync(cfg: Config, proj: Projection, dry_run: bool, adopt_all: bool = False) -> SyncResult:
     target = cfg.target
     if not (target / MARKER).is_file():
         raise SystemExit(
             f"{target}: no {MARKER} file. Create it once by hand (run with --init) to mark this folder as a projection target."
         )
     have = existing_files(target)
-    written, unchanged = [], 0
+    manifest = read_manifest(target)
+    if adopt_all:
+        # Asked for by hand, once, for a target that only this tool ever wrote.
+        ours = {rel: (manifest or {}).get(rel, "") for rel in have}
+    elif manifest is None:
+        # A target from before the manifest: only what the source produces now is ours.
+        # Anything else stays where it is.
+        ours = {rel: "" for rel in have if rel in proj.files}
+    else:
+        ours = dict(manifest)
+
+    written, kept, unchanged = [], [], 0
     for rel, data in sorted(proj.files.items()):
         cur = have.get(rel)
-        if cur is not None and cur.stat().st_size == len(data) and hashlib.sha256(cur.read_bytes()).digest() == hashlib.sha256(data).digest():
+        if cur is not None and rel not in ours:
+            kept.append(rel)  # somebody else's file holds this path
+            continue
+        if cur is not None and cur.stat().st_size == len(data) and _sha(cur.read_bytes()) == _sha(data):
             unchanged += 1
             continue
         written.append(rel)
-    deleted = sorted(set(have) - set(proj.files))
-    if have and len(deleted) > cfg.max_delete_fraction * len(have):
+
+    deleted, released = [], []
+    for rel in sorted(set(ours) - set(proj.files)):
+        cur = have.get(rel)
+        if cur is None:
+            continue  # already gone; it leaves the manifest below
+        if ours[rel] and _sha(cur.read_bytes()) != ours[rel]:
+            released.append(rel)  # edited by hand since we wrote it: not ours to delete
+            continue
+        deleted.append(rel)
+    on_disk = [rel for rel in ours if rel in have]
+    if on_disk and len(deleted) > cfg.max_delete_fraction * len(on_disk):
         raise SystemExit(
-            f"refusing to delete {len(deleted)} of {len(have)} files (max_delete_fraction {cfg.max_delete_fraction}); check the source"
+            f"refusing to delete {len(deleted)} of {len(on_disk)} files this tool wrote "
+            f"(max_delete_fraction {cfg.max_delete_fraction}); check the source"
         )
+    foreign = len(set(have) - set(ours)) + len(released)
+    result = SyncResult(written, deleted, unchanged, kept, released, foreign)
     if dry_run:
-        return SyncResult(written, deleted, unchanged)
+        return result
+
     uid = gid = None
     if cfg.owner:
         uid, gid = (int(x) for x in cfg.owner.split(":"))
+    # Every path is checked before the first change, so a refusal leaves the target as it was.
+    dests = {rel: inside(target, rel) for rel in written + deleted}
+    final = {rel: _sha(data) for rel, data in proj.files.items() if rel not in kept}
+    # The manifest goes first and names every file about to be written, so a run
+    # that stops halfway leaves no file of ours that a later run takes for a stranger's.
+    ahead = {rel: h for rel, h in ours.items() if rel in have and rel not in released}
+    ahead.update({rel: final[rel] for rel in written})
+    _write_manifest(target, ahead, uid, gid)
     for rel in written:
-        dest = target / rel
+        dest = dests[rel]
         _makedirs(dest.parent, target, uid, gid)
-        fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(proj.files[rel])
-            os.chmod(tmp, 0o644)
-            if uid is not None:
-                os.chown(tmp, uid, gid)
-            os.replace(tmp, dest)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        _write_atomic(dest, proj.files[rel], uid, gid)
+    emptied = set()
     for rel in deleted:
-        have[rel].unlink()
-    for dirpath, dirnames, filenames in os.walk(target, topdown=False):
-        p = Path(dirpath)
-        if p != target and not any(p.iterdir()) and not p.name.startswith(".attachments"):
-            p.rmdir()
-    return SyncResult(written, deleted, unchanged)
+        dest = dests[rel]
+        dest.unlink()
+        emptied.add(dest.parent)
+    # Only folders that our own deletions emptied are removed, never one a person made.
+    for d in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+        while d != target and target in d.parents and not any(d.iterdir()):
+            d.rmdir()
+            d = d.parent
+    _write_manifest(target, final, uid, gid)
+    return result
 
 
 def _makedirs(d: Path, root: Path, uid, gid) -> None:
@@ -766,12 +856,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
     ap.add_argument("--list-excluded", action="store_true", help="list every excluded path in the report")
     ap.add_argument("--init", action="store_true", help="create the target marker file, then stop")
+    ap.add_argument("--adopt-all", action="store_true",
+                    help="treat every file now in the target as written by this tool (once, for a target no person writes in)")
     args = ap.parse_args(argv)
     cfg = Config.load(args.config)
 
     if args.init:
         cfg.target.mkdir(parents=True, exist_ok=True)
-        (cfg.target / MARKER).write_text("This folder is written by obsidian-collectives. Local edits are overwritten.\n")
+        (cfg.target / MARKER).write_text("obsidian-collectives writes pages into this folder. The files it wrote are listed in "
+            f"{MANIFEST}; edits to those are overwritten. Other files are left alone.\n")
         print(f"marked {cfg.target}")
         return 0
 
@@ -781,9 +874,14 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg.target.exists() and args.dry_run:
         print(f"\ntarget {cfg.target} does not exist yet: every page would be written")
         return 0
-    res = sync(cfg, proj, args.dry_run)
+    res = sync(cfg, proj, args.dry_run, adopt_all=args.adopt_all)
     verb = "would write" if args.dry_run else "wrote"
     print(f"\n{verb} {len(res.written)}, {'would delete' if args.dry_run else 'deleted'} {len(res.deleted)}, unchanged {res.unchanged}")
+    print(f"files of others left alone: {res.foreign}")
+    for rel in res.kept:
+        print(f"not written, a file of somebody else holds the path: {rel}", file=sys.stderr)
+    for rel in res.released:
+        print(f"not deleted, edited by hand since it was written: {rel}", file=sys.stderr)
     if args.dry_run:
         return 0
     if cfg.post_command and (res.written or res.deleted):
@@ -795,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(cfg.last_ok).write_text(
             json.dumps({"finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "commit": proj.commit,
                         "pages": len(proj.files), "written": len(res.written), "deleted": len(res.deleted),
+                        "kept": len(res.kept), "foreign": res.foreign,
                         "seconds": round(time.time() - started, 1)}) + "\n"
         )
     return 0

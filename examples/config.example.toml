@@ -50,5 +50,6 @@ post_command = "sh -c 'cd /srv/nextcloud && docker compose exec -T -u www-data a
 # Touched after every good run, for a freshness alert.
 last_ok = "/var/lib/obsidian-collectives/LAST_OK"
 
-# Refuse a run that would delete more than this share of the files already in the target.
+# Refuse a run that would delete more than this share of the files this tool wrote into the target.
+# Files it did not write are never deleted, whatever this says.
 max_delete_fraction = 0.5
