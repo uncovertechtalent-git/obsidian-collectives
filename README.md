@@ -17,7 +17,7 @@ Each run:
 
 1. Lists the vault's files (`git ls-files` in a git checkout, so untracked and ignored files never leave the vault).
 2. Selects notes: scope (`include`, `include_frontmatter`), then exclusions (`exclude` globs, `exclude_frontmatter`, `exclude_content` regexes, built-in secret patterns). Dot files and folders are always out.
-3. Renders each note as a page and writes only what changed, atomically. Deletes pages it wrote whose source is gone, and removes folders that this emptied. Files it did not write are left alone.
+3. Renders each note as a page and writes only what changed, atomically. Deletes pages it wrote whose source is gone, and removes folders it made once they are empty. Files it did not write are left alone.
 4. Runs `post_command` when something changed, then writes `last_ok` (JSON: time, commit, counts) for a freshness alert.
 
 ## Mapping
@@ -60,9 +60,9 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 ## Safety rails
 
 - The target folder must hold a `.obsidian-collectives-target` marker (made by `--init`). Without it the run stops, so a wrong path cannot be wiped.
-- The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote. Only those files are ever overwritten or deleted. It is written before the pages, so a run that stops halfway leaves no page of its own unlisted. See [Pages written by hand](#pages-written-by-hand).
+- The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote, and the folders it made. Only those are overwritten, deleted, or removed. See [Pages written by hand](#pages-written-by-hand) for the rules and their limits.
 - A run that would delete more than `max_delete_fraction` of the files the tool wrote stops (default 0.5), so an empty or broken checkout does not empty the collective.
-- Every path is checked to lie inside the target folder before the first change; a path that leaves it, or a symbolic link, stops the run.
+- Every path is checked to lie inside the target folder before the first change; a path that leaves it, or one that passes through a symbolic link, stops the run.
 - Hidden folders that Collectives writes itself (`.attachments.<id>`) are left in place.
 - `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. Run it and read it before the first real run.
 
@@ -86,15 +86,30 @@ The folder of a collective is named by a number that `collectives:create` does n
 
 ## Pages written by hand
 
-People can write pages in a collective that this tool also writes to. The rules:
+People can write pages in a collective that this tool also writes to. The tool changes a file only when its manifest says the tool wrote it. The rules:
 
-- A file that is not in the manifest is never overwritten, moved, or deleted. This holds for pages, for folders (also empty ones), and for attachments.
-- When the vault later produces a page on a path that a hand-written page already holds, the hand-written page stays and the run says so on stderr (`not written, a file of somebody else holds the path`). `last_ok` counts these as `kept`.
-- A page the tool wrote is still overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
-- A target from before the manifest (marker, no manifest): the first run treats as its own only the files the source produces now, and leaves every other file alone. Old pages of earlier runs then stay. When no person has written in that collective, run once with `--adopt-all`: it treats every file now in the target as written by the tool. Run it with `--dry-run` first and read the delete count.
-- A broken manifest stops the run.
+- A file with no manifest entry is not overwritten and not deleted. This holds for pages and for attachments.
+- A folder is removed only when the tool made it and it is empty. A folder a person made stays, also when it is empty and also when the tool's pages in it come and go.
+- When the vault produces a page on a path that something else holds, the run leaves that path alone and says so on stderr (`not written, a file or folder of somebody else holds the path`). This covers a hand-written page of the same name, the same name in another spelling on a file system that ignores case, a folder where the page would go, and a file where a folder is needed. `last_ok` counts these as `kept`.
+- A page the tool wrote is overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
+- A run that stops halfway leaves a manifest that names what it was about to write, with the hash of the new content. The next run takes a file on such a path as its own only when the old manifest entry or that hash says so.
+- A symbolic link on a path the tool would write or delete stops the run before any change.
+- A broken manifest stops the run. Repair it or restore it from a backup.
 
-Known limits. Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
+### A target from before the manifest
+
+A target with the marker and no manifest was written by an older version, or lost its manifest. The first run then treats a file as its own only when it sits on a path the source produces and either equals the projection or carries the fixed start of the configured banner. Every other file is left alone and counted under `files of others left alone`. Two things follow, and each has a flag for one run by hand:
+
+- Pages of earlier runs whose source is gone stay, and so do folders that hold them. In a collective where no person has written, `--adopt-all` treats every file now in the target as written by the tool, so those pages are deleted.
+- Pages of earlier runs that carry another banner than today's config are kept and not updated. `--adopt-source-paths` treats every file on a path the source produces as written by the tool, so they are overwritten. A hand-written page on such a path is overwritten too.
+
+Run either flag with `--dry-run` first. The report lists every file the flag would overwrite or delete (`adopted, would be overwritten`, `adopted, would be deleted`); read that list before the real run. Neither flag belongs in a timer.
+
+### Known limits
+
+- Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
+- The check and the write are two steps. A person who creates a page on a path in the moment between them loses it to the run.
+- A folder that an older version made and that a later run empties stays, because nothing records who made it. `--adopt-all` clears such folders.
 
 ## Tests
 

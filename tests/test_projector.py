@@ -346,6 +346,104 @@ class TestSync(Fixture):
         self.assertEqual((res.written, res.kept, res.foreign), ([], [], 0))
         self.assertTrue((self.dst / "topics/New two.md").exists())
 
+    def fail_at(self, n):
+        real, calls = P._write_atomic, []
+
+        def failing(dest, data, uid, gid):
+            calls.append(dest.name)
+            if len(calls) == n:
+                raise OSError("disk full")
+            real(dest, data, uid, gid)
+
+        with mock.patch.object(P, "_write_atomic", failing), self.assertRaises(OSError):
+            self.run_main()
+        return calls
+
+    def test_page_written_by_hand_after_a_stopped_run_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.src, "topics/New one.md", "one\n")
+        write(self.src, "topics/New two.md", "two\n")
+        calls = self.fail_at(3)  # the manifest, one page, then the disk fails
+        missing = "New two.md" if calls[1] == "New one.md" else "New one.md"
+        self.assertFalse((self.dst / "topics" / missing).exists())
+        write(self.dst, f"topics/{missing}", "a person wrote this while the run was down\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics" / missing).read_text(), "a person wrote this while the run was down\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertEqual(res.kept, [f"topics/{missing}"])
+
+    def test_stopped_run_does_not_orphan_a_changed_page(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.src, "topics/Secret Plan.md", "changed in the vault\n")
+        self.fail_at(2)  # the manifest is written, the page is not
+        (self.src / "topics/Secret Plan.md").unlink()
+        self.assertEqual(self.run_main(), 0)
+        self.assertFalse((self.dst / "topics/Secret Plan.md").exists())  # still ours, so deleted with its source
+
+    def test_old_target_keeps_a_hand_written_page_on_a_source_path(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / P.MANIFEST).unlink()
+        page = self.dst / "topics/Alpha.md"
+        page.write_text("written by hand, no banner")
+        self.run_main()
+        self.assertEqual(page.read_text(), "written by hand, no banner")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="source-paths")
+        self.assertEqual((res.adopted, res.written), (["topics/Alpha.md"], ["topics/Alpha.md"]))
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True, adopt="all")
+        self.assertEqual(res.adopted, ["topics/Alpha.md"])
+        self.assertEqual(page.read_text(), "written by hand, no banner")
+        self.run_main("--adopt-source-paths")
+        self.assertIn("Read-only projection", page.read_text())
+
+    def test_hand_made_folder_survives_our_pages_coming_and_going(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "topics/Projects").mkdir()
+        write(self.src, "topics/Projects/X.md", "x\n")
+        self.run_main()
+        self.assertTrue((self.dst / "topics/Projects/X.md").exists())
+        (self.src / "topics/Projects/X.md").unlink()
+        self.run_main()
+        self.assertFalse((self.dst / "topics/Projects/X.md").exists())
+        self.assertTrue((self.dst / "topics/Projects").is_dir())  # a person made it, so it stays, empty or not
+
+    def test_folder_or_file_in_the_way_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "topics/Epsilon.md").mkdir()  # a folder where a page would go
+        write(self.dst, "topics/sub", "a file where a folder is needed\n")
+        write(self.src, "topics/Epsilon.md", "e\n")
+        write(self.src, "topics/sub/Zeta.md", "z\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertTrue((self.dst / "topics/Epsilon.md").is_dir())
+        self.assertEqual((self.dst / "topics/sub").read_text(), "a file where a folder is needed\n")
+        res = P.sync(self.cfg(), P.project(self.cfg()), dry_run=True)
+        self.assertIn("topics/Epsilon.md", res.kept)
+        self.assertIn("topics/sub/Zeta.md", res.kept)
+
+    def test_other_spelling_of_a_source_path_is_kept(self):
+        self.run_main("--init")
+        self.run_main()
+        write(self.dst, "topics/Delta.md", "written by hand\n")
+        if not (self.dst / "topics/delta.md").exists():
+            self.skipTest("this file system tells Delta.md and delta.md apart")
+        write(self.src, "topics/delta.md", "from the vault\n")
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual((self.dst / "topics/Delta.md").read_text(), "written by hand\n")
+
+    def test_symbolic_link_inside_the_target_stops_the_run(self):
+        self.run_main("--init")
+        self.run_main()
+        (self.dst / "By hand").mkdir()
+        (self.dst / "topics/linked").symlink_to(self.dst / "By hand", target_is_directory=True)
+        write(self.src, "topics/linked/Eta.md", "eta\n")
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(list((self.dst / "By hand").iterdir()), [])
+
     def test_broken_manifest_stops_the_run(self):
         self.run_main("--init")
         self.run_main()
