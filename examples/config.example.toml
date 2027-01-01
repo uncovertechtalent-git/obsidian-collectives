@@ -59,3 +59,13 @@ max_delete_fraction = 0.5
 # overwrite those pages. The word people_write on a line of its own in the
 # target's .obsidian-collectives-target file does the same.
 # people_write = true
+
+# Copy every file as it is, byte for byte, to the same path: no banner, no link rewriting, no
+# generated folder pages. For a source that already holds the pages as the collective shows them.
+# An edit made by hand in the collective is then kept, not overwritten, and the adopt flags are
+# refused as with people_write (see README, "Plain pages").
+# plain_pages = true
+
+# Stop when the source holds more files or bytes than this. Set both when somebody else can push to it.
+# max_files = 5000
+# max_bytes = 200000000

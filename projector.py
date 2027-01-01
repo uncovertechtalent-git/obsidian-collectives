@@ -3,7 +3,8 @@
 
 The vault is the source for the pages this tool writes: every run brings those
 pages in step with the vault, so edits made to them in the collective are
-overwritten and a page whose source note is gone is deleted. The tool keeps a
+overwritten (with plain_pages they are kept and reported) and a page whose
+source note is gone is deleted. The tool keeps a
 list of the files it wrote (the manifest) and touches no other file, so pages
 that people write in the same collective stay as they are.
 
@@ -18,6 +19,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -87,6 +89,13 @@ class Config:
     # People write pages in this collective by hand. The adopt flags then refuse the target.
     # The same word as a line of its own in the target's marker file has the same effect.
     people_write: bool = False
+    # Copy every file as it is, byte for byte, to the same path: no banner, no link rewriting,
+    # no generated folder pages. An edit made by hand in the collective then wins over the source.
+    # Such a target counts as one where people write, so the adopt flags refuse it.
+    plain_pages: bool = False
+    # Stop before anything is read when the source holds more than this. 0: no limit.
+    max_files: int = 0
+    max_bytes: int = 0
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -232,11 +241,12 @@ def list_source(root: Path) -> list[str]:
             ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True
         )
         paths = [p for p in res.stdout.decode("utf-8", "surrogateescape").split("\0") if p]
-        return sorted(p for p in paths if (root / p).is_file())
+        return sorted(p for p in paths if (root / p).is_symlink() or (root / p).is_file())
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for f in filenames:
+        # A link to a folder is not walked into; it is listed, so that select() can name it.
+        for f in filenames + [d for d in dirnames if Path(dirpath, d).is_symlink()]:
             out.append(Path(dirpath, f).relative_to(root).as_posix())
     return sorted(out)
 
@@ -294,12 +304,21 @@ def select(cfg: Config, paths: list[str]) -> Selection:
         if hidden.search(p):
             drop(p, "hidden path (.*)")
             continue
+        full = cfg.source / p
+        mode = full.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            # Never followed: whoever can write to the source could otherwise publish any file
+            # this process can read.
+            drop(p, "symbolic link")
+            continue
+        if not stat.S_ISREG(mode):
+            drop(p, "not a regular file")  # a pipe would block the run, a device has no end
+            continue
         is_note = p.lower().endswith(NOTE_EXT)
         in_scope = not includes or any(rx.match(p) for rx in includes)
         if not in_scope and not (cfg.include_frontmatter and is_note):
             drop(p, "outside include")
             continue
-        full = cfg.source / p
         # Every file is scanned, binaries included (null bytes do not stop the scan).
         text = full.read_bytes().decode("utf-8", "replace")
         fields, body = split_frontmatter(text) if is_note else ({}, "")
@@ -594,19 +613,25 @@ class Projection:
     selection: Selection
     stats: RenderStats
     commit: str
+    plain: bool = False
 
 
 def project(cfg: Config) -> Projection:
     paths = list_source(cfg.source)
+    size = sum((cfg.source / p).lstat().st_size for p in paths) if cfg.max_bytes else 0
+    if (cfg.max_files and len(paths) > cfg.max_files) or size > cfg.max_bytes:
+        raise SystemExit(
+            f"refusing a source of {len(paths)} files{f' and {size} bytes' if size else ''}: "
+            f"more than max_files {cfg.max_files} or max_bytes {cfg.max_bytes}"
+        )
     sel = select(cfg, paths)
-    plan_layout(cfg, sel.notes)
     secrets = [re.compile(p) for p in cfg.secret_patterns]
     asset_data: dict[str, bytes | None] = {}
 
     def asset_ok(a: str) -> bool:
-        """Read an embedded file once, at render time, and scan the bytes that get
-        copied: it may have changed or gone since select(). A file that fails
-        is never linked, so no page points at a missing asset."""
+        """Read a file that is copied as it is once, and scan the bytes that get
+        copied: it may have changed or gone since select(). An embedded file that
+        fails is never linked, so no page points at a missing asset."""
         if a not in asset_data:
             try:
                 data = (cfg.source / a).read_bytes()
@@ -623,9 +648,16 @@ def project(cfg: Config) -> Projection:
             asset_data[a] = data
         return asset_data[a] is not None
 
-    resolver = Resolver(sel.notes, sel.assets, asset_ok)
     commit = source_commit(cfg.source)
     stats = RenderStats()
+    if cfg.plain_pages:
+        for p in sorted(set(sel.notes) | sel.assets):
+            if not asset_ok(p):
+                sel.notes.pop(p, None)
+                sel.assets.discard(p)
+        return Projection({nfc(p): asset_data[p] for p in sorted(set(sel.notes) | sel.assets)}, sel, stats, commit, plain=True)
+    plan_layout(cfg, sel.notes)
+    resolver = Resolver(sel.notes, sel.assets, asset_ok)
     files: dict[str, bytes] = {}
     for note in sel.notes.values():
         files[note.dest] = render(cfg, note, resolver, commit, stats).encode()
@@ -674,6 +706,8 @@ class SyncResult:
     # With --adopt-source-paths or --adopt-all: files with no manifest entry that the run overwrites or deletes.
     adopted: list[str] = field(default_factory=list)
     refusal: str = ""  # set when the delete guard stops the run
+    # With plain_pages: files with no manifest entry that equal the source and count as ours from this run on.
+    taken: list[str] = field(default_factory=list)
 
 
 def existing_files(target: Path, clashes: set[str] | None = None) -> dict[str, Path]:
@@ -770,7 +804,7 @@ def inside(target: Path, rel: str) -> Path:
 
 def people_write(cfg: Config) -> bool:
     """True when the config or the target's marker file says that people write pages there."""
-    if cfg.people_write:
+    if cfg.people_write or cfg.plain_pages:
         return True
     try:
         lines = (cfg.target / MARKER).read_text(encoding="utf-8").splitlines()
@@ -803,7 +837,21 @@ def _claim(cfg: Config, proj: Projection, have: dict[str, Path], manifest: Manif
     """Which files in the target are ours: path to the hash we wrote. A file claimed without a
     manifest entry gets the hash of what it holds now."""
     ours: dict[str, str] = {}
-    if manifest is not None:
+    if cfg.plain_pages:
+        # A page carries no banner that warns its reader, so an edit made by hand is kept: a file
+        # on a source path is ours only while it holds what we wrote, or what the source holds.
+        # Taking over a file that equals the source loses nothing.
+        known = manifest or Manifest()
+        for rel in have:
+            if rel in proj.files:
+                h = _sha(have[rel].read_bytes())
+                if h in (known.files.get(rel), known.pending.get(rel), _sha(proj.files[rel])):
+                    ours[rel] = h
+            elif rel in known.files:
+                ours[rel] = known.files[rel]  # the caller compares it before it deletes
+            elif rel in known.pending and _sha(have[rel].read_bytes()) == known.pending[rel]:
+                ours[rel] = known.pending[rel]
+    elif manifest is not None:
         ours.update({rel: h for rel, h in manifest.files.items() if rel in have})
         for rel, h in manifest.pending.items():
             # A run stopped before it finished. The file is ours when the old entry says so,
@@ -891,7 +939,9 @@ def sync(cfg: Config, proj: Projection, dry_run: bool, adopt: str = "") -> SyncR
         inside(target, d)
     foreign = len(set(have) - set(ours)) + len(released)
     adopted = sorted(rel for rel in written + deleted if adopt and rel in have and (manifest is None or rel not in manifest.files))
-    result = SyncResult(written, deleted, unchanged, kept, released, foreign, adopted, refusal)
+    recorded = set(manifest.files) | set(manifest.pending) if manifest else set()
+    taken = sorted(rel for rel in ours if cfg.plain_pages and rel not in recorded and rel not in adopted)
+    result = SyncResult(written, deleted, unchanged, kept, released, foreign, adopted, refusal, taken)
     if dry_run:
         return result  # with the refusal in it, so the caller can still show what the run would do
     if refusal:
@@ -974,10 +1024,14 @@ def report(proj: Projection, show_excluded: bool) -> str:
         out.append(f"{t:<28}{kept[t]:>11}{dropped[t]:>10}{unused[t]:>13}")
     out.append(f"{'total':<28}{sum(kept.values()):>11}{sum(dropped.values()):>10}{sum(unused.values()):>13}")
     out.append("")
-    out.append("'other files' are non-note files nobody embeds; they are not projected.")
-    out.append(f"embedded files projected: {len(proj.stats.assets_used)}")
-    out.append(f"links rewritten: {proj.stats.links}, unresolved (rendered as italic text): {proj.stats.unresolved}")
-    out.append(f"pages in the collective: {sum(1 for f in proj.files if not f.startswith(ASSET_DIR + '/'))}")
+    if proj.plain:
+        out.append("plain pages: every file is copied as it is, the other files too.")
+        out.append(f"pages from the source: {len(sel.notes)}, other files: {len(sel.assets)}")
+    else:
+        out.append("'other files' are non-note files nobody embeds; they are not projected.")
+        out.append(f"embedded files projected: {len(proj.stats.assets_used)}")
+        out.append(f"links rewritten: {proj.stats.links}, unresolved (rendered as italic text): {proj.stats.unresolved}")
+        out.append(f"pages in the collective: {sum(1 for f in proj.files if not f.startswith(ASSET_DIR + '/'))}")
     out.append("")
     out.append("exclusion rules hit:")
     for reason, n in sorted(sel.rules_hit.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -1012,8 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.init:
         cfg.target.mkdir(parents=True, exist_ok=True)
         (cfg.target / MARKER).write_text("obsidian-collectives writes pages into this folder. The files it wrote are listed in "
-            f"{MANIFEST}; edits to those are overwritten. Other files are left alone.\n"
-            + (f"{PEOPLE_WRITE}\n" if cfg.people_write else ""))
+            f"{MANIFEST}; edits to those are {'kept and reported' if cfg.plain_pages else 'overwritten'}. Other files are left alone.\n"
+            + (f"{PEOPLE_WRITE}\n" if people_write(cfg) else ""))
         print(f"marked {cfg.target}")
         return 0
 
@@ -1028,10 +1082,17 @@ def main(argv: list[str] | None = None) -> int:
     verb = "would write" if args.dry_run else "wrote"
     print(f"\n{verb} {len(res.written)}, {'would delete' if args.dry_run else 'deleted'} {len(res.deleted)}, unchanged {res.unchanged}")
     print(f"files of others left alone: {res.foreign}")
+    if res.taken:
+        print(f"already equal to the source, {'would count' if args.dry_run else 'count'} as written by this tool: {len(res.taken)}")
+    if args.dry_run:
+        for what, rels in (("would write", res.written), ("would delete", res.deleted), ("would take over, equal to the source", res.taken)):
+            for rel in rels:
+                print(f"{what}: {rel}")
     for rel in res.adopted:
         print(f"adopted, {'would be' if args.dry_run else 'now'} {'deleted' if rel in res.deleted else 'overwritten'}: {rel}")
+    why = "it was edited by hand, or somebody else holds the path" if cfg.plain_pages else "a file or folder of somebody else holds the path"
     for rel in res.kept:
-        print(f"not written, a file or folder of somebody else holds the path: {rel}", file=sys.stderr)
+        print(f"not written, {why}: {rel}", file=sys.stderr)
     for rel in res.released:
         print(f"not deleted, edited by hand since it was written: {rel}", file=sys.stderr)
     if args.dry_run:

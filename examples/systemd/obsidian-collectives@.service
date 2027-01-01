@@ -1,0 +1,40 @@
+[Unit]
+Description=Project a source into Nextcloud Collectives (instance %i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The sync reads files that other people wrote, so it runs without root and can write only to its own
+# folders. A drop-in hides the rest of the Nextcloud folder (TemporaryFileSystem=), opens the collective's
+# folder in it (BindPaths=), and hands over the deploy key (LoadCredential=), see the README.
+User=www-data
+Group=www-data
+StateDirectory=obsidian-collectives-%i
+ExecStart=/usr/local/sbin/obsidian-collectives-sync /etc/obsidian-collectives/%i.env
+# As root and outside the sandbox: Nextcloud's file scan, when the sync left a note that it is due.
+ExecStartPost=+/usr/local/sbin/obsidian-collectives-rescan /etc/obsidian-collectives/%i.env
+TimeoutStartSec=10min
+Nice=10
+IOSchedulingClass=idle
+UMask=0022
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# No single file above this, a fetched pack included.
+LimitFSIZE=1G
