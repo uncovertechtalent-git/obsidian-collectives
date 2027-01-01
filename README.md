@@ -45,7 +45,7 @@ With `plain_pages = true` the source holds the pages exactly as the collective s
 
 - Files that are not Markdown are copied too, to the path they have in the source. Hidden paths, symbolic links, and files with a secret in them stay out, and `include`, `exclude`, and the frontmatter rules work as usual.
 - A file that is already in the collective and equals the source counts as written by the tool from then on. So pages that were uploaded earlier come under the source without being written again: put the same files into the source first. A file that differs is left alone and named on stderr.
-- A page that someone edits in the collective is left alone as well, because no banner told them that it would be overwritten. The run names it on every pass (`it was edited by hand, or somebody else holds the path`) and `last_ok` counts it under `kept`. To bring it back in step, put the edited text into the source, or delete the page in the collective and let the next run write it again.
+- A page that someone edits in the collective is left alone as well, because no banner told them that it would be overwritten. The run names it on every pass (`it was edited by hand, or somebody else holds the path`) and `last_ok` counts it under `kept`. The adopt flags refuse such a target, as with `people_write`. To bring a page back in step, put the edited text into the source, or delete the page in the collective and let the next run write it again.
 - Give each folder its `Readme.md` in the source, and the top folder too if the tool should write the landing page. Collectives creates an empty `Readme.md` in a folder that has none, and that file then belongs to somebody else. A file named `README.md` is not the folder's page: it shows as a page called README.
 - Links must be written the way the Collectives web app follows them: `/apps/collectives/<name>-<id>/<folder>/<page title>`.
 - Git on a machine that converts line ends changes the bytes. A `.gitattributes` with the line `* -text` in the source prevents that.
@@ -73,7 +73,8 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 - The target folder must hold a `.obsidian-collectives-target` marker (made by `--init`). Without it the run stops, so a wrong path cannot be wiped.
 - The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote, and the folders it made. Only those are overwritten, deleted, or removed. See [Pages written by hand](#pages-written-by-hand) for the rules and their limits.
 - A run that would delete more than `max_delete_fraction` of the files the tool wrote stops (default 0.5), so an empty or broken checkout does not empty the collective.
-- A symbolic link in the source is never followed, in a git checkout or outside one. The run often has more rights than the people who write the source, and a link could otherwise publish any file it can read.
+- Only regular files are read from the source. A symbolic link is never followed, in a git checkout or outside one. The run often has more rights than the people who write the source, and a link could otherwise publish any file it can read.
+- `max_files` and `max_bytes` stop a run whose source is larger than that. Set both when somebody else can push to the source.
 - Every path is checked to lie inside the target folder before the first change; a path that leaves it, or one that passes through a symbolic link, stops the run.
 - Hidden folders that Collectives writes itself (`.attachments.<id>`) are left in place.
 - `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. It also names every file the run would write, delete, or take over. Run it and read it before the first real run.
@@ -98,11 +99,15 @@ The folder of a collective is named by a number that `collectives:create` does n
 
 ### More than one collective
 
-Each collective has its own env file and config. `obsidian-collectives-sync` takes the env file as its argument (an absolute path; without one it reads `/etc/obsidian-collectives/sync.env`), and the template units take its name:
+Each collective has its own env file, config, and checkout. `obsidian-collectives-sync` takes the env file as its argument (an absolute path; without one it reads `/etc/obsidian-collectives/sync.env`), and the template units take its name:
 
 ```bash
-# /etc/obsidian-collectives/handbook.env: CONFIG, LIBDIR, CHECKOUT, SSH_CONFIG or DEPLOY_KEY
-# its config: own source, own target, own last_ok
+# The units need the scripts of the same release: an older sync script ignores the argument and syncs the first collective.
+install -m 755 projector.py graph_to_notes.py /usr/local/lib/obsidian-collectives/
+install -m 755 examples/sync.sh /usr/local/sbin/obsidian-collectives-sync
+install -m 755 examples/rescan.sh /usr/local/sbin/obsidian-collectives-rescan
+# /etc/obsidian-collectives/handbook.env and handbook.toml: see below. Then clone the repository into CHECKOUT, and
+# chown -R www-data:www-data the state folder /var/lib/obsidian-collectives-handbook.
 python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --init
 python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --dry-run --list-excluded
 install -m 644 examples/systemd/obsidian-collectives@.* /etc/systemd/system/
@@ -111,6 +116,34 @@ systemctl daemon-reload && systemctl enable --now obsidian-collectives@handbook.
 
 The template timer runs every 5 minutes. Two instances must not share a target, a checkout, or a `last_ok`.
 
+The template service does not run the sync as root. It runs as `www-data`, the owner of the collective's files, in a sandbox that sees no home folder and can write only to its own state folder and to what a drop-in opens for it. Nextcloud's file scan needs more rights, so it is a second step: the sync leaves a note that a scan is due, and `obsidian-collectives-rescan` runs as root after it, reads nothing that came from the source, and takes the note away when the scan went through. A scan that fails is tried again on the next run.
+
+```bash
+# /etc/obsidian-collectives/handbook.env (root:root 644, no secret in it)
+CONFIG=/etc/obsidian-collectives/handbook.toml
+LIBDIR=/usr/local/lib/obsidian-collectives
+CHECKOUT=/var/lib/obsidian-collectives-handbook/source
+SSH_CONFIG=/etc/obsidian-collectives/handbook.ssh_config
+SCAN_DUE=/var/lib/obsidian-collectives-handbook/scan-due
+SCAN_COMMAND="cd /srv/nextcloud && docker compose exec -T -u www-data app php occ files:scan-app-data collectives/7 </dev/null"
+```
+
+```toml
+# in handbook.toml
+source = "/var/lib/obsidian-collectives-handbook/source"
+post_command = "touch /var/lib/obsidian-collectives-handbook/scan-due"
+last_ok = "/var/lib/obsidian-collectives-handbook/LAST_OK"
+```
+
+```ini
+# /etc/systemd/system/obsidian-collectives@handbook.service.d/local.conf
+[Service]
+BindPaths=/srv/nextcloud/data/appdata_abc123/collectives/7
+LoadCredential=deploy_key:/etc/obsidian-collectives/handbook.deploy_key
+```
+
+The key stays readable for root only; systemd hands the service a copy. In `handbook.ssh_config` name it as `IdentityFile ${CREDENTIALS_DIRECTORY}/deploy_key`, with `IdentitiesOnly yes`, `BatchMode yes`, and a `UserKnownHostsFile` that holds the server's host key.
+
 ## Pages written by hand
 
 People can write pages in a collective that this tool also writes to. The tool changes a file only when its manifest says the tool wrote it. The rules:
@@ -118,7 +151,7 @@ People can write pages in a collective that this tool also writes to. The tool c
 - A file with no manifest entry is not overwritten and not deleted. This holds for pages and for attachments.
 - A folder is removed only when the manifest lists it as made by the tool and it is empty. A folder a person made stays, also when it is empty and also when the tool's pages in it come and go.
 - When the vault produces a page on a path that something else holds, the run leaves that path alone and says so on stderr (`not written, a file or folder of somebody else holds the path`). This covers a hand-written page of the same name, the same name in another spelling on a file system that ignores case, a folder where the page would go, and a file where a folder is needed. `last_ok` counts these as `kept`.
-- A page the tool wrote is overwritten on the next run when someone edits it; the banner on each page says so. When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
+- A page the tool wrote is overwritten on the next run when someone edits it; the banner on each page says so. (With `plain_pages` it is kept and reported, see [Plain pages](#plain-pages).) When its source note is gone and the page was edited by hand since, it is left in place and dropped from the manifest.
 - A run that stops halfway leaves a manifest that names what it was about to write, with the hash of the new content. The next run takes a file on such a path as its own only when the old manifest entry or that hash says so.
 - A symbolic link on a path the tool would write or delete stops the run before any change.
 - Names are compared in one Unicode form (NFC), and new pages are written in it. A note that a macOS checkout hands over with decomposed letters and the page on the server are one page. Two files in the target whose names differ only in Unicode form are both left alone.
@@ -137,6 +170,7 @@ Run either flag with `--dry-run` first. The report lists every file the flag wou
 
 ### Known limits
 
+- When `post_command` fails, the run ends with an error, and the next run has nothing to write and does not repeat the command. Nextcloud then sees the new pages after the next change, or after the command is run by hand. The template service with `SCAN_DUE` does not have this limit.
 - Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
 - The check and the write are two steps. A person who creates a page on a path in the moment between them loses it to the run.
 - A folder that an older version made and that a later run empties stays, because nothing records who made it. `--adopt-all` clears such a folder as long as it still holds a page.

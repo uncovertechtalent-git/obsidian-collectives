@@ -50,7 +50,7 @@ class Base(unittest.TestCase):
         put(self.src, PAGES)
         self.cfg_path = self.base / "c.toml"
         self.cfg_path.write_text(f'source = "{self.src}"\ntarget = "{self.dst}"\nplain_pages = true\n'
-                                 f'people_write = true\nlast_ok = "{self.base}/LAST_OK"\n')
+                                 f'last_ok = "{self.base}/LAST_OK"\n')
         self.run_main("--init")
 
     def run_main(self, *flags: str) -> tuple[int, str, str]:
@@ -146,9 +146,31 @@ class Plain(Base):
         self.run_main()
         self.assertEqual(tree(self.dst), PAGES)
 
-    def test_adopt_flags_stay_refused(self):
-        with self.assertRaises(SystemExit):
-            self.run_main("--adopt-source-paths")
+    def test_adopt_flags_are_refused_without_people_write_in_the_config(self):
+        for flag in ("--adopt-source-paths", "--adopt-all"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                self.run_main(flag)
+        marker = (self.dst / P.MARKER).read_text()
+        self.assertIn(P.PEOPLE_WRITE, marker.splitlines())
+        self.assertIn("kept and reported", marker)
+
+    def test_source_above_a_limit_is_refused_before_a_write(self):
+        for line in ("max_files = 6", "max_bytes = 50"):
+            with self.subTest(line=line):
+                text = self.cfg_path.read_text()
+                self.cfg_path.write_text(text + line + "\n")
+                with self.assertRaises(SystemExit):
+                    self.run_main()
+                self.cfg_path.write_text(text)
+        self.assertEqual(tree(self.dst), {})
+        self.cfg_path.write_text(self.cfg_path.read_text() + "max_files = 7\nmax_bytes = 5000\n")
+        self.run_main()
+        self.assertEqual(tree(self.dst), PAGES)
+
+    def test_a_pipe_in_the_source_does_not_block_the_run(self):
+        os.mkfifo(self.src / "Terms/pipe.md")
+        _, out, _ = self.run_main("--dry-run", "--list-excluded")
+        self.assertIn("Terms/pipe.md  [not a regular file]", out)
 
 
 class SymbolicLinks(Base):
@@ -160,6 +182,8 @@ class SymbolicLinks(Base):
         (self.src / "Terms/leak.md").symlink_to(self.base / "outside.md")
         (self.src / "Terms/leak.png").symlink_to(self.base / "outside.png")
         (self.src / "Terms/inner.md").symlink_to("Beta.md")
+        (self.src / "leak folder").symlink_to(self.base)
+        (self.src / "broken.md").symlink_to("nowhere.md")
         put(self.src, {"Terms/Gamma.md": b"![[leak.png]] [[leak]]\n"})
         git(self.src, "add", "-A")
         for plain in ("true", "false"):
@@ -167,7 +191,8 @@ class SymbolicLinks(Base):
                 text = self.cfg_path.read_text().replace("plain_pages = true", f"plain_pages = {plain}")
                 self.cfg_path.write_text(text)
                 _, out, _ = self.run_main("--dry-run", "--list-excluded")
-                self.assertIn("Terms/leak.md  [symbolic link]", out)
+                for name in ("Terms/leak.md", "leak folder", "broken.md"):
+                    self.assertIn(f"{name}  [symbolic link]", out)
                 self.run_main()
                 got = tree(self.dst)
                 self.assertFalse([p for p in got if "leak" in p or "inner" in p])
@@ -222,9 +247,29 @@ class Instances(unittest.TestCase):
                 self.assertEqual(res.returncode, 2)
                 self.assertIn(arg, res.stderr)
 
+    @unittest.skipIf(Path("/etc/obsidian-collectives/sync.env").exists(), "this machine has a real env file")
     def test_without_an_argument_the_first_file_is_read(self):
-        text = (ROOT / "examples/sync.sh").read_text()
-        self.assertIn("env_file=${1:-/etc/obsidian-collectives/sync.env}", text)
+        res = self.sync()
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("/etc/obsidian-collectives/sync.env", res.stderr)
+
+    def test_scan_runs_when_due_and_is_tried_again_after_a_failure(self):
+        due, ran, ok = (self.base / n for n in ("due", "ran", "ok"))
+        env = self.base / "scan.env"
+        env.write_text(f"SCAN_DUE='{due}'\nSCAN_COMMAND=\"echo x >>'{ran}'; test -e '{ok}'\"\n")
+
+        def rescan() -> int:
+            return subprocess.run(["sh", str(ROOT / "examples/rescan.sh"), str(env)], capture_output=True).returncode
+
+        self.assertEqual(rescan(), 0)
+        self.assertFalse(ran.exists())
+        due.touch()
+        self.assertNotEqual(rescan(), 0)
+        self.assertTrue(due.exists())
+        ok.touch()
+        self.assertEqual(rescan(), 0)
+        self.assertFalse(due.exists())
+        self.assertEqual(ran.read_text(), "x\nx\n")
 
 
 if __name__ == "__main__":

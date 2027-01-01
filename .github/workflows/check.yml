@@ -16,10 +16,11 @@ jobs:
       - name: unit tests
         run: python3 -m unittest discover -s tests -v
       - name: shellcheck
-        run: shellcheck -s sh examples/sync.sh
+        run: shellcheck -s sh examples/sync.sh examples/rescan.sh
       - name: systemd units verify
         run: |
           sudo install -m 755 examples/sync.sh /usr/local/sbin/obsidian-collectives-sync
+          sudo install -m 755 examples/rescan.sh /usr/local/sbin/obsidian-collectives-rescan
           systemd-analyze verify examples/systemd/*.service examples/systemd/*.timer
       - name: example config loads
         run: python3 -c "import projector; projector.Config.load(__import__('pathlib').Path('examples/config.example.toml'))"

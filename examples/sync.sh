@@ -13,6 +13,7 @@
 # NOTES_STYLE needs the graph_to_notes.py of the same release: install both files together.
 # or a git clone of an Obsidian vault, pulled with a read-only deploy key:
 #   SSH_CONFIG=/etc/obsidian-collectives/ssh_config  (or DEPLOY_KEY=/etc/obsidian-collectives/deploy_key)
+# SCAN_DUE and SCAN_COMMAND belong to rescan.sh, for a sync that does not run as root.
 set -eu
 env_file=${1:-/etc/obsidian-collectives/sync.env}
 case $env_file in
