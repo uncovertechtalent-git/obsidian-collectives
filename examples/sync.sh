@@ -1,5 +1,7 @@
 #!/bin/sh
-# Refresh the source, then project it. Reads /etc/obsidian-collectives/sync.env:
+# Refresh the source, then project it.
+#   obsidian-collectives-sync [ENV_FILE]
+# One env file per collective; without an argument it is /etc/obsidian-collectives/sync.env. It sets:
 #   CONFIG=/etc/obsidian-collectives/config.toml
 #   LIBDIR=/usr/local/lib/obsidian-collectives      holds projector.py and graph_to_notes.py
 #   CHECKOUT=/var/lib/obsidian-collectives/source   the config's `source`
@@ -12,8 +14,14 @@
 # or a git clone of an Obsidian vault, pulled with a read-only deploy key:
 #   SSH_CONFIG=/etc/obsidian-collectives/ssh_config  (or DEPLOY_KEY=/etc/obsidian-collectives/deploy_key)
 set -eu
+env_file=${1:-/etc/obsidian-collectives/sync.env}
+case $env_file in
+  /*) ;;
+  *) echo "the env file needs an absolute path: $env_file" >&2; exit 2 ;;
+esac
+[ -r "$env_file" ] || { echo "no such env file: $env_file" >&2; exit 2; }
 # shellcheck source=/dev/null
-. /etc/obsidian-collectives/sync.env
+. "$env_file"
 if [ -n "${GRAPH_URL:-}" ]; then
   tmp=$(mktemp)
   trap 'rm -f "$tmp"' EXIT

@@ -39,6 +39,17 @@ Links inside code spans and fenced code blocks are left alone.
 
 Set `collective_url` to the collective's address as the browser shows it (for example `/apps/collectives/Notes-7`). The Collectives web app resolves a link against the browser URL, where a page has no `.md` and a folder page has no `Readme.md`, so with `collective_url` set every page link is written as a router path: `<collective_url>/<folder>/<page title>`. Without it, links stay relative file paths, which other Markdown readers follow but Collectives does not. Links to embedded files stay relative file paths either way.
 
+## Plain pages
+
+With `plain_pages = true` the source holds the pages exactly as the collective shows them, and every file is copied as it is, byte for byte, to the same path. There is no banner, no link rewriting, and no generated folder page. This fits a git repository that several people or agents push pages to, in a collective where people write pages of their own.
+
+- Files that are not Markdown are copied too, to the path they have in the source. Hidden paths, symbolic links, and files with a secret in them stay out, and `include`, `exclude`, and the frontmatter rules work as usual.
+- A file that is already in the collective and equals the source counts as written by the tool from then on. So pages that were uploaded earlier come under the source without being written again: put the same files into the source first. A file that differs is left alone and named on stderr.
+- A page that someone edits in the collective is left alone as well, because no banner told them that it would be overwritten. The run names it on every pass (`it was edited by hand, or somebody else holds the path`) and `last_ok` counts it under `kept`. To bring it back in step, put the edited text into the source, or delete the page in the collective and let the next run write it again.
+- Give each folder its `Readme.md` in the source, and the top folder too if the tool should write the landing page. Collectives creates an empty `Readme.md` in a folder that has none, and that file then belongs to somebody else. A file named `README.md` is not the folder's page: it shows as a page called README.
+- Links must be written the way the Collectives web app follows them: `/apps/collectives/<name>-<id>/<folder>/<page title>`.
+- Git on a machine that converts line ends changes the bytes. A `.gitattributes` with the line `* -text` in the source prevents that.
+
 ## Link graphs
 
 `graph_to_notes.py graph.json notes/` reads
@@ -62,9 +73,10 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 - The target folder must hold a `.obsidian-collectives-target` marker (made by `--init`). Without it the run stops, so a wrong path cannot be wiped.
 - The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote, and the folders it made. Only those are overwritten, deleted, or removed. See [Pages written by hand](#pages-written-by-hand) for the rules and their limits.
 - A run that would delete more than `max_delete_fraction` of the files the tool wrote stops (default 0.5), so an empty or broken checkout does not empty the collective.
+- A symbolic link in the source is never followed, in a git checkout or outside one. The run often has more rights than the people who write the source, and a link could otherwise publish any file it can read.
 - Every path is checked to lie inside the target folder before the first change; a path that leaves it, or one that passes through a symbolic link, stops the run.
 - Hidden folders that Collectives writes itself (`.attachments.<id>`) are left in place.
-- `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. Run it and read it before the first real run.
+- `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. It also names every file the run would write, delete, or take over. Run it and read it before the first real run.
 
 ## Install
 
@@ -83,6 +95,21 @@ systemctl daemon-reload && systemctl enable --now obsidian-collectives.timer
 ```
 
 The folder of a collective is named by a number that `collectives:create` does not print: list `appdata_<instanceid>/collectives/` before and after and take the new number (the instance id is `occ config:system:get instanceid`). Check that the folder holds the collective's landing page (`Readme.md`) before you `--init` it; the first projection replaces that page.
+
+### More than one collective
+
+Each collective has its own env file and config. `obsidian-collectives-sync` takes the env file as its argument (an absolute path; without one it reads `/etc/obsidian-collectives/sync.env`), and the template units take its name:
+
+```bash
+# /etc/obsidian-collectives/handbook.env: CONFIG, LIBDIR, CHECKOUT, SSH_CONFIG or DEPLOY_KEY
+# its config: own source, own target, own last_ok
+python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --init
+python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --dry-run --list-excluded
+install -m 644 examples/systemd/obsidian-collectives@.* /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now obsidian-collectives@handbook.timer
+```
+
+The template timer runs every 5 minutes. Two instances must not share a target, a checkout, or a `last_ok`.
 
 ## Pages written by hand
 

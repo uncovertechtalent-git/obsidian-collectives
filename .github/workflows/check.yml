@@ -20,6 +20,6 @@ jobs:
       - name: systemd units verify
         run: |
           sudo install -m 755 examples/sync.sh /usr/local/sbin/obsidian-collectives-sync
-          systemd-analyze verify examples/systemd/obsidian-collectives.service examples/systemd/obsidian-collectives.timer
+          systemd-analyze verify examples/systemd/*.service examples/systemd/*.timer
       - name: example config loads
         run: python3 -c "import projector; projector.Config.load(__import__('pathlib').Path('examples/config.example.toml'))"

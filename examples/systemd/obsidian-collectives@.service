@@ -1,0 +1,10 @@
+[Unit]
+Description=Project a source into Nextcloud Collectives (instance %i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/obsidian-collectives-sync /etc/obsidian-collectives/%i.env
+Nice=10
+IOSchedulingClass=idle
