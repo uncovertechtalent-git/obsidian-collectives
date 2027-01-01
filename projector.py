@@ -245,7 +245,8 @@ def list_source(root: Path) -> list[str]:
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for f in filenames:
+        # A link to a folder is not walked into; it is listed, so that select() can name it.
+        for f in filenames + [d for d in dirnames if Path(dirpath, d).is_symlink()]:
             out.append(Path(dirpath, f).relative_to(root).as_posix())
     return sorted(out)
 

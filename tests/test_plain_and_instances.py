@@ -178,16 +178,17 @@ class SymbolicLinks(Base):
 
     def test_link_is_not_followed(self):
         put(self.base, {"outside.md": b"not for the collective\n", "outside.png": b"nor this\n"})
-        git(self.src, "init", "-q")
         (self.src / "Terms/leak.md").symlink_to(self.base / "outside.md")
         (self.src / "Terms/leak.png").symlink_to(self.base / "outside.png")
         (self.src / "Terms/inner.md").symlink_to("Beta.md")
         (self.src / "leak folder").symlink_to(self.base)
         (self.src / "broken.md").symlink_to("nowhere.md")
         put(self.src, {"Terms/Gamma.md": b"![[leak.png]] [[leak]]\n"})
-        git(self.src, "add", "-A")
-        for plain in ("true", "false"):
-            with self.subTest(plain=plain):
+        for checkout, plain in ((False, "true"), (True, "true"), (True, "false")):
+            if checkout and not (self.src / ".git").exists():
+                git(self.src, "init", "-q")
+                git(self.src, "add", "-A")
+            with self.subTest(checkout=checkout, plain=plain):
                 text = self.cfg_path.read_text().replace("plain_pages = true", f"plain_pages = {plain}")
                 self.cfg_path.write_text(text)
                 _, out, _ = self.run_main("--dry-run", "--list-excluded")
@@ -254,21 +255,25 @@ class Instances(unittest.TestCase):
         self.assertIn("/etc/obsidian-collectives/sync.env", res.stderr)
 
     def test_scan_runs_when_due_and_is_tried_again_after_a_failure(self):
-        due, ran, ok = (self.base / n for n in ("due", "ran", "ok"))
+        due, ran, ok, mark = (self.base / n for n in ("due", "ran", "ok", "mark"))
         env = self.base / "scan.env"
-        env.write_text(f"SCAN_DUE='{due}'\nSCAN_COMMAND=\"echo x >>'{ran}'; test -e '{ok}'\"\n")
+        env.write_text(f"SCAN_DUE='{due}'\nSCAN_OK='{mark}'\nSCAN_COMMAND=\"echo x >>'{ran}'; test -e '{ok}'\"\n")
 
         def rescan() -> int:
             return subprocess.run(["sh", str(ROOT / "examples/rescan.sh"), str(env)], capture_output=True).returncode
 
         self.assertEqual(rescan(), 0)
         self.assertFalse(ran.exists())
+        self.assertTrue(mark.exists())
+        mark.unlink()
         due.touch()
         self.assertNotEqual(rescan(), 0)
         self.assertTrue(due.exists())
+        self.assertFalse(mark.exists())
         ok.touch()
         self.assertEqual(rescan(), 0)
         self.assertFalse(due.exists())
+        self.assertTrue(mark.exists())
         self.assertEqual(ran.read_text(), "x\nx\n")
 
 

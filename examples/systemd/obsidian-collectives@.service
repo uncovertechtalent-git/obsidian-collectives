@@ -5,9 +5,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# The sync reads files that other people wrote, so it runs without root and sees only its own folders.
-# A drop-in opens the collective's folder (BindPaths=) and hands over the deploy key (LoadCredential=),
-# see the README.
+# The sync reads files that other people wrote, so it runs without root and can write only to its own
+# folders. A drop-in hides the rest of the Nextcloud folder (TemporaryFileSystem=), opens the collective's
+# folder in it (BindPaths=), and hands over the deploy key (LoadCredential=), see the README.
 User=www-data
 Group=www-data
 StateDirectory=obsidian-collectives-%i

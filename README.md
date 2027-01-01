@@ -74,7 +74,7 @@ Only `id` and `title` are required, and only the fields above are carried over; 
 - The tool keeps a manifest, `.obsidian-collectives-manifest.json` in the target folder: the path and hash of every file it wrote, and the folders it made. Only those are overwritten, deleted, or removed. See [Pages written by hand](#pages-written-by-hand) for the rules and their limits.
 - A run that would delete more than `max_delete_fraction` of the files the tool wrote stops (default 0.5), so an empty or broken checkout does not empty the collective.
 - Only regular files are read from the source. A symbolic link is never followed, in a git checkout or outside one. The run often has more rights than the people who write the source, and a link could otherwise publish any file it can read.
-- `max_files` and `max_bytes` stop a run whose source is larger than that. Set both when somebody else can push to the source.
+- `max_files` and `max_bytes` stop a run whose source is larger than that. Set both when somebody else can push to the source. They act after the fetch, so the disk needs its own guard: a limit on pushes at the git server, or a quota.
 - Every path is checked to lie inside the target folder before the first change; a path that leaves it, or one that passes through a symbolic link, stops the run.
 - Hidden folders that Collectives writes itself (`.attachments.<id>`) are left in place.
 - `--dry-run --list-excluded` prints counts per top folder, every exclusion rule hit, and every excluded path inside the scope, and writes nothing. It also names every file the run would write, delete, or take over. Run it and read it before the first real run.
@@ -106,17 +106,21 @@ Each collective has its own env file, config, and checkout. `obsidian-collective
 install -m 755 projector.py graph_to_notes.py /usr/local/lib/obsidian-collectives/
 install -m 755 examples/sync.sh /usr/local/sbin/obsidian-collectives-sync
 install -m 755 examples/rescan.sh /usr/local/sbin/obsidian-collectives-rescan
-# /etc/obsidian-collectives/handbook.env and handbook.toml: see below. Then clone the repository into CHECKOUT, and
-# chown -R www-data:www-data the state folder /var/lib/obsidian-collectives-handbook.
+# /etc/obsidian-collectives/handbook.env and handbook.toml: see below. Both must be readable for www-data.
+state=/var/lib/obsidian-collectives-handbook
+install -d -m 755 "$state"
+GIT_SSH_COMMAND="ssh -i /etc/obsidian-collectives/handbook.deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/obsidian-collectives/known_hosts" \
+  git clone git@git.example.org:team/handbook.git "$state/source"
+chown -R www-data:www-data "$state"
 python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --init
-python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --dry-run --list-excluded
+(cd / && runuser -u www-data -- python3 /usr/local/lib/obsidian-collectives/projector.py /etc/obsidian-collectives/handbook.toml --dry-run --list-excluded)   # git refuses a checkout of another user
 install -m 644 examples/systemd/obsidian-collectives@.* /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now obsidian-collectives@handbook.timer
 ```
 
 The template timer runs every 5 minutes. Two instances must not share a target, a checkout, or a `last_ok`.
 
-The template service does not run the sync as root. It runs as `www-data`, the owner of the collective's files, in a sandbox that sees no home folder and can write only to its own state folder and to what a drop-in opens for it. Nextcloud's file scan needs more rights, so it is a second step: the sync leaves a note that a scan is due, and `obsidian-collectives-rescan` runs as root after it, reads nothing that came from the source, and takes the note away when the scan went through. A scan that fails is tried again on the next run.
+The template service does not run the sync as root. It runs as `www-data`, the owner of the collective's files, in a sandbox that sees no home folder and can write only to its own state folder and to what a drop-in opens for it. Nextcloud's file scan needs more rights, so it is a second step: the sync leaves a note that a scan is due, and `obsidian-collectives-rescan` runs as root after it, reads nothing that came from the source, and takes the note away when the scan went through. A scan that fails is tried again after the next sync that succeeds. Point a freshness alert at `SCAN_OK`: it is written only when the sync and the scan both went through, while `last_ok` knows nothing of the scan.
 
 ```bash
 # /etc/obsidian-collectives/handbook.env (root:root 644, no secret in it)
@@ -125,6 +129,7 @@ LIBDIR=/usr/local/lib/obsidian-collectives
 CHECKOUT=/var/lib/obsidian-collectives-handbook/source
 SSH_CONFIG=/etc/obsidian-collectives/handbook.ssh_config
 SCAN_DUE=/var/lib/obsidian-collectives-handbook/scan-due
+SCAN_OK=/var/lib/obsidian-collectives/handbook.ok
 SCAN_COMMAND="cd /srv/nextcloud && docker compose exec -T -u www-data app php occ files:scan-app-data collectives/7 </dev/null"
 ```
 
@@ -138,9 +143,12 @@ last_ok = "/var/lib/obsidian-collectives-handbook/LAST_OK"
 ```ini
 # /etc/systemd/system/obsidian-collectives@handbook.service.d/local.conf
 [Service]
+TemporaryFileSystem=/srv/nextcloud:ro
 BindPaths=/srv/nextcloud/data/appdata_abc123/collectives/7
 LoadCredential=deploy_key:/etc/obsidian-collectives/handbook.deploy_key
 ```
+
+`TemporaryFileSystem=` hides the rest of the Nextcloud folder from the sync, which could otherwise read it as `www-data`. It is not needed when Nextcloud lies under `/home` or `/root`, which the unit hides anyway.
 
 The key stays readable for root only; systemd hands the service a copy. In `handbook.ssh_config` name it as `IdentityFile ${CREDENTIALS_DIRECTORY}/deploy_key`, with `IdentitiesOnly yes`, `BatchMode yes`, and a `UserKnownHostsFile` that holds the server's host key.
 
@@ -170,7 +178,7 @@ Run either flag with `--dry-run` first. The report lists every file the flag wou
 
 ### Known limits
 
-- When `post_command` fails, the run ends with an error, and the next run has nothing to write and does not repeat the command. Nextcloud then sees the new pages after the next change, or after the command is run by hand. The template service with `SCAN_DUE` does not have this limit.
+- When `post_command` fails, the run ends with an error, and the next run has nothing to write and does not repeat the command. Nextcloud then sees the new pages after the next change, or after the command is run by hand. The template service with `SCAN_DUE` repeats it. Only a run that is killed between the last write and the command leaves no note.
 - Collectives turns a page into a folder when someone adds a subpage under it (`Page.md` becomes `Page/Readme.md`). When that happens to a page the tool wrote, the next run writes `Page.md` again beside the folder, and the moved copy stays as a hand-written page. The same holds when someone renames or moves such a page. So keep hand-written pages under top pages of their own.
 - The check and the write are two steps. A person who creates a page on a path in the moment between them loses it to the run.
 - A folder that an older version made and that a later run empties stays, because nothing records who made it. `--adopt-all` clears such a folder as long as it still holds a page.
